@@ -1,0 +1,14 @@
+[package]
+name = "gpui-registry"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Copia código de catálogos de GPUI al proyecto."
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+similar = "2"
+tempfile = "3"
+toml = { version = "0.9", features = ["preserve_order"] }
