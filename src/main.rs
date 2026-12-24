@@ -23,7 +23,7 @@ enum Command {
     List,
     /// Copia ítems y lo que necesitan. No pisa archivos modificados.
     Add {
-        /// `button`, `components/button` o `catalogo:button`.
+        /// `button`, `components/button`, `@catalogo/button` o `dueño/repo/button`.
         #[arg(required = true)]
         items: Vec<String>,
         /// Reemplaza también los archivos modificados.
@@ -37,7 +37,11 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let project = Project::find(&std::env::current_dir()?)?;
-    let registry = Registry::load(&project)?;
+    let names = match &cli.command {
+        Command::List => &[],
+        Command::Add { items, .. } | Command::Diff { items } => items.as_slice(),
+    };
+    let registry = Registry::load(&project, names)?;
     match cli.command {
         Command::List => list(&registry),
         Command::Add { items, overwrite } => add(&registry, &project, &items, overwrite)?,
@@ -58,6 +62,7 @@ fn list(registry: &Registry) {
 fn add(registry: &Registry, project: &Project, names: &[String], overwrite: bool) -> Result<()> {
     let mut installed = project.installed()?;
     let found = registry.resolve(names, &installed)?;
+    project.add_catalogs(registry.undeclared())?;
     let mut kept = false;
     let (mut added, mut removed) = (Vec::new(), Vec::new());
     for found in &found {

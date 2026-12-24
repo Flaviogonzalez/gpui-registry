@@ -42,6 +42,10 @@ impl Catalog {
         let items: BTreeMap<String, Item> =
             toml::from_str(&index).context("catalog.toml no es válido")?;
         for (id, item) in &items {
+            // Con más barras se confundiría con `dueño/repo/item`.
+            if id.starts_with('@') || id.matches('/').count() > 1 {
+                bail!("`{id}` no es un nombre válido; se escribe `tipo/nombre`");
+            }
             for file in &item.files {
                 // Un catálogo ajeno no puede escribir fuera de `src/ui`.
                 if !Path::new(file)
@@ -93,7 +97,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_paths_outside_ui() {
+    fn rejects_invalid_names_and_paths_outside_ui() {
         let folder = tempfile::tempdir().unwrap();
         let load = |file: &str| {
             fs::write(
@@ -104,6 +108,12 @@ mod tests {
             Catalog::load(Source::open(".", folder.path()).unwrap())
         };
         assert!(load("a/b.rs").is_ok());
+        for id in ["@a/b", "a/b/c"] {
+            let index = format!("['{id}']\ndescription = ''\n");
+            fs::write(folder.path().join("catalog.toml"), index).unwrap();
+            let source = Source::open(".", folder.path()).unwrap();
+            assert!(Catalog::load(source).is_err(), "{id}");
+        }
         for file in ["../main.rs", "/tmp/a.rs", "C:/a.rs", r"a\..\b.rs", "a.toml"] {
             assert!(load(file).is_err(), "{file}");
         }

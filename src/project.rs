@@ -61,22 +61,34 @@ impl Project {
 
     /// Los catálogos declarados y de dónde salen, en el orden en que están escritos.
     pub fn catalogs(&self) -> Result<Vec<(String, String)>> {
-        let Some(config) = read_optional(&self.root.join(CONFIG))? else {
-            bail!(
-                "falta {CONFIG} junto a Cargo.toml. Por ejemplo:\n\n\
-                 [catalogs]\nbase = \"github:dueño/repo\""
-            );
-        };
-        let config: Config =
-            toml::from_str(&config).with_context(|| format!("{CONFIG} no es válido"))?;
-        config
-            .catalogs
-            .into_iter()
-            .map(|(name, source)| match source {
-                toml::Value::String(source) => Ok((name, source)),
-                _ => bail!("{CONFIG}: `{name}` tiene que ser un texto"),
-            })
-            .collect()
+        let config = read_optional(&self.root.join(CONFIG))?;
+        config.map_or(Ok(Vec::new()), |config| parse_catalogs(&config))
+    }
+
+    /// Declara catálogos al final de `gpui-registry.toml`, y lo crea si falta.
+    pub fn add_catalogs(&self, catalogs: &[(String, String)]) -> Result<()> {
+        if catalogs.is_empty() {
+            return Ok(());
+        }
+        let path = self.root.join(CONFIG);
+        let mut config = read_optional(&path)?.unwrap_or_else(|| "[catalogs]\n".into());
+        let mut expected = parse_catalogs(&config)?;
+        expected.extend_from_slice(catalogs);
+        if !config.ends_with('\n') {
+            config.push('\n');
+        }
+        let lines: String = catalogs
+            .iter()
+            .map(|(name, source)| format!("{name:?} = {source:?}\n"))
+            .collect();
+        config.push_str(&lines);
+        // El archivo puede estar escrito de una forma que no admita agregar al final.
+        if !parse_catalogs(&config).is_ok_and(|catalogs| catalogs == expected) {
+            bail!("no se pudo editar {CONFIG}; falta agregar en `catalogs`:\n{lines}");
+        }
+        write(&path, &config)?;
+        print!("{CONFIG}: se agregó {lines}");
+        Ok(())
     }
 
     /// De qué catálogo salió cada ítem instalado.
@@ -231,6 +243,19 @@ impl Project {
     }
 }
 
+fn parse_catalogs(config: &str) -> Result<Vec<(String, String)>> {
+    let config: Config =
+        toml::from_str(config).with_context(|| format!("{CONFIG} no es válido"))?;
+    config
+        .catalogs
+        .into_iter()
+        .map(|(name, source)| match source {
+            toml::Value::String(source) => Ok((name, source)),
+            _ => bail!("{CONFIG}: `{name}` tiene que ser un texto"),
+        })
+        .collect()
+}
+
 fn read_optional(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(normalize(text))),
@@ -355,7 +380,7 @@ mod tests {
     #[test]
     fn reads_catalogs_in_file_order() {
         let (dir, project) = project();
-        assert!(project.catalogs().is_err());
+        assert!(project.catalogs().unwrap().is_empty());
         fs::write(
             dir.path().join(CONFIG),
             "[catalogs]\nz = \"../z\"\na = \"github:a/a\"\n",
@@ -366,6 +391,27 @@ mod tests {
             project.catalogs().unwrap(),
             expected.map(|(name, source)| (name.to_owned(), source.to_owned()))
         );
+    }
+
+    #[test]
+    fn adds_catalogs_without_touching_the_rest() {
+        let (dir, project) = project();
+        let path = dir.path().join(CONFIG);
+        let new = [("a/ui".to_owned(), "github:a/ui".to_owned())];
+        project.add_catalogs(&new).unwrap();
+        assert_eq!(project.catalogs().unwrap(), new);
+
+        fs::write(&path, "# Nota\n[catalogs]\nz = \"../z\" # local").unwrap();
+        project.add_catalogs(&new).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# Nota\n[catalogs]\nz = \"../z\" # local\n\"a/ui\" = \"github:a/ui\"\n"
+        );
+
+        let inline = "catalogs = { z = \"../z\" }\n";
+        fs::write(&path, inline).unwrap();
+        assert!(project.add_catalogs(&new).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), inline);
     }
 
     #[test]

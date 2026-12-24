@@ -11,6 +11,10 @@ use crate::{
 /// Los catálogos del proyecto, por prioridad.
 pub struct Registry {
     catalogs: Vec<(String, Catalog)>,
+    /// El nombre y el origen de cada uno.
+    sources: Vec<(String, String)>,
+    /// Cuántos de esos estaban declarados en el proyecto.
+    known: usize,
 }
 
 /// Un ítem y el catálogo del que sale.
@@ -25,16 +29,94 @@ pub struct Found<'a> {
 /// De qué catálogo sale cada ítem, cuando no decide el orden.
 type Origins = BTreeMap<String, String>;
 
+/// Un ítem como se escribe en la terminal.
+#[derive(Debug, PartialEq)]
+enum Reference<'a> {
+    /// `button` o `components/button`.
+    Any(&'a str),
+    /// `@acme/button`: de un catálogo declarado.
+    Named(&'a str, &'a str),
+    /// `dueño/repo/button`: de un repo de GitHub, declarado o no.
+    GitHub(&'a str, &'a str),
+}
+
+impl<'a> Reference<'a> {
+    fn parse(text: &'a str) -> Result<Self> {
+        if let Some(rest) = text.strip_prefix('@') {
+            return match rest.split_once('/') {
+                Some((catalog, item)) if !catalog.is_empty() && !item.is_empty() => {
+                    Ok(Self::Named(catalog, item))
+                }
+                _ => bail!("`{text}` no es válido; se escribe `@catalogo/item`"),
+            };
+        }
+        // Los nombres dentro de un catálogo tienen a lo sumo una barra.
+        let Some((end, _)) = text.match_indices('/').nth(1) else {
+            return Ok(Self::Any(text));
+        };
+        let (repository, item) = (&text[..end], &text[end + 1..]);
+        let valid = |part: &str| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        };
+        if item.is_empty() || !repository.split('/').all(valid) {
+            bail!("`{text}` no es válido; se escribe `dueño/repo/item`");
+        }
+        Ok(Self::GitHub(repository, item))
+    }
+}
+
+/// El nombre con el que está declarado un repo de GitHub.
+fn declared<'a>(sources: &'a [(String, String)], repository: &str) -> Option<&'a str> {
+    sources
+        .iter()
+        .find(|(_, source)| {
+            source.strip_prefix("github:").is_some_and(|address| {
+                let address = address.split('#').next().unwrap_or_default();
+                address.eq_ignore_ascii_case(repository)
+            })
+        })
+        .map(|(name, _)| name.as_str())
+}
+
 impl Registry {
-    pub fn load(project: &Project) -> Result<Self> {
+    /// Abre los catálogos del proyecto y los repos de GitHub que se nombren en `names`.
+    pub fn load(project: &Project, names: &[String]) -> Result<Self> {
+        let mut sources = project.catalogs()?;
+        let known = sources.len();
+        for name in names {
+            if let Reference::GitHub(repository, _) = Reference::parse(name)?
+                && declared(&sources, repository).is_none()
+            {
+                sources.push((repository.to_owned(), format!("github:{repository}")));
+            }
+        }
+        if sources.is_empty() {
+            bail!(
+                "el proyecto no tiene catálogos. Se puede instalar directo de GitHub con \
+                 `gpui-registry add dueño/repo/item`, o declararlos en gpui-registry.toml:\n\n\
+                 [catalogs]\nbase = \"github:dueño/repo\""
+            );
+        }
         let mut catalogs = Vec::new();
-        for (name, source) in project.catalogs()? {
-            let catalog = Source::open(&source, project.root())
+        for (name, source) in &sources {
+            let catalog = Source::open(source, project.root())
                 .and_then(Catalog::load)
                 .with_context(|| format!("catálogo `{name}`"))?;
-            catalogs.push((name, catalog));
+            catalogs.push((name.clone(), catalog));
         }
-        Ok(Self { catalogs })
+        Ok(Self {
+            catalogs,
+            sources,
+            known,
+        })
+    }
+
+    /// Los catálogos que se nombraron sin estar declarados, y de dónde salen.
+    pub fn undeclared(&self) -> &[(String, String)] {
+        &self.sources[self.known..]
     }
 
     pub fn catalogs(&self) -> impl Iterator<Item = (&str, &Catalog)> {
@@ -44,16 +126,20 @@ impl Registry {
     }
 
     /// Los ítems pedidos y los que necesitan, cada uno después de sus requisitos.
-    /// El catálogo de cada uno es el pedido con `catalogo:`, si no el ya instalado, si no el primero
+    /// El catálogo de cada uno es el que se haya pedido, si no el ya instalado, si no el primero
     /// que lo tenga.
     pub fn resolve(&self, names: &[String], installed: &Origins) -> Result<Vec<Found<'_>>> {
         let mut origins = installed.clone();
         let mut chosen = Origins::new();
         let mut ids = Vec::new();
         for name in names {
-            let (catalog, name) = match name.split_once(':') {
-                Some((catalog, name)) => (Some(catalog), name),
-                None => (None, name.as_str()),
+            let (catalog, name) = match Reference::parse(name)? {
+                Reference::Any(name) => (None, name),
+                Reference::Named(catalog, name) => (Some(catalog), name),
+                Reference::GitHub(repository, name) => {
+                    let catalog = declared(&self.sources, repository);
+                    (Some(catalog.unwrap_or(repository)), name)
+                }
             };
             let id = self.id(catalog, name, installed)?;
             if let Some(catalog) = catalog {
@@ -178,6 +264,10 @@ mod tests {
     type Fixture<'a> = (&'a str, &'a [(&'a str, &'a [&'a str])]);
 
     fn registry(catalogs: &[Fixture]) -> Registry {
+        let sources: Vec<_> = catalogs
+            .iter()
+            .map(|(name, _)| (name.to_string(), format!("github:{name}/ui#v1")))
+            .collect();
         let catalogs = catalogs
             .iter()
             .map(|(name, items)| {
@@ -193,7 +283,11 @@ mod tests {
                 (name.to_string(), Catalog::load(source).unwrap())
             })
             .collect();
-        Registry { catalogs }
+        Registry {
+            catalogs,
+            known: sources.len(),
+            sources,
+        }
     }
 
     fn resolve(registry: &Registry, names: &[&str], installed: &[(&str, &str)]) -> Result<String> {
@@ -232,7 +326,7 @@ mod tests {
             "base:lib/button"
         );
         assert!(resolve(&registry, &["nada"], &[]).is_err());
-        assert!(resolve(&registry, &["nada:button"], &[]).is_err());
+        assert!(resolve(&registry, &["@nada/button"], &[]).is_err());
     }
 
     #[test]
@@ -251,21 +345,57 @@ mod tests {
             resolve(&registry, names, installed).unwrap()
         };
         assert_eq!(tokens(&["tokens"], &[]), "base:lib/tokens");
-        assert_eq!(tokens(&["acme:tokens"], &[]), "acme:lib/tokens");
+        assert_eq!(tokens(&["@acme/tokens"], &[]), "acme:lib/tokens");
         assert_eq!(
             tokens(&["tokens"], &[("lib/tokens", "acme")]),
             "acme:lib/tokens"
         );
         assert_eq!(
-            tokens(&["base:tokens"], &[("lib/tokens", "acme")]),
+            tokens(&["@base/tokens"], &[("lib/tokens", "acme")]),
             "base:lib/tokens"
         );
         // Lo pedido vale también para lo que lo necesita, en cualquier orden.
         assert_eq!(
-            tokens(&["button", "acme:tokens"], &[]),
+            tokens(&["button", "@acme/tokens"], &[]),
             "base:lib/button acme:lib/tokens base:ui/button"
         );
-        assert!(resolve(&registry, &["base:tokens", "acme:tokens"], &[]).is_err());
+        assert!(resolve(&registry, &["@base/tokens", "@acme/tokens"], &[]).is_err());
+    }
+
+    #[test]
+    fn reads_every_way_to_name_an_item() {
+        use Reference::*;
+        for (text, expected) in [
+            ("button", Any("button")),
+            ("ui/button", Any("ui/button")),
+            ("@acme/button", Named("acme", "button")),
+            ("@acme/ui/button", Named("acme", "ui/button")),
+            ("acme/repo.rs/button", GitHub("acme/repo.rs", "button")),
+            ("acme/repo/ui/button", GitHub("acme/repo", "ui/button")),
+        ] {
+            assert_eq!(Reference::parse(text).unwrap(), expected);
+        }
+        for text in [
+            "@acme",
+            "@/a",
+            "@acme/",
+            "a//b",
+            "a/b/",
+            "https://a/b",
+            "a b/c/d",
+        ] {
+            assert!(Reference::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_github_repository_uses_its_declared_name() {
+        let registry = registry(&[BASE, ("acme", &[("lib/tokens", &[])])]);
+        assert_eq!(
+            resolve(&registry, &["Acme/ui/tokens"], &[]).unwrap(),
+            "acme:lib/tokens"
+        );
+        assert!(resolve(&registry, &["acme/otro/tokens"], &[]).is_err());
     }
 
     #[test]

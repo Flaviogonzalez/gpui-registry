@@ -27,7 +27,8 @@ Los dos primeros admiten `#rama` o `#etiqueta`. Se bajan con `git` en cada coman
 ```sh
 gpui-registry list
 gpui-registry add button input
-gpui-registry add acme:button
+gpui-registry add @acme/button
+gpui-registry add dueño/repo/button
 gpui-registry diff
 ```
 
@@ -43,11 +44,17 @@ La función se puede editar: `add` solo suma al final las líneas de los ítems 
 
 `diff` compara lo instalado con los catálogos. Las líneas con `+` son las que traería `add --overwrite`.
 
+### Cómo se nombra un ítem
+
+- `button` o `components/button`: del primer catálogo que lo tenga.
+- `@acme/button`: del catálogo declarado como `acme`.
+- `dueño/repo/button`: de ese repo de GitHub, sin declararlo antes. `add` lo agrega al final de `gpui-registry.toml`, y crea el archivo si falta.
+
 ## Varios catálogos
 
 Un ítem puede necesitar otros de cualquier catálogo del proyecto. Cuando varios tienen el mismo, se usa:
 
-1. el que se pida, como en `acme:button`;
+1. el que se pida, como en `@acme/button`;
 2. si no, el que ya esté instalado;
 3. si no, el primero de `gpui-registry.toml`.
 
@@ -55,7 +62,7 @@ Un ítem puede necesitar otros de cualquier catálogo del proyecto. Cuando vario
 
 ## Hacer un catálogo
 
-Es una carpeta o un repo con un `catalog.toml` en la raíz. Cada entrada se llama `tipo/nombre`, y todos los campos son opcionales salvo `description`:
+Es una carpeta o un repo con un `catalog.toml` en la raíz. Cada entrada se llama `tipo/nombre`, con una sola barra, y todos los campos son opcionales salvo `description`:
 
 ```toml
 ["themes/acme"]
