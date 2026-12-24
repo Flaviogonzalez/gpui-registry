@@ -4,15 +4,16 @@ use anyhow::{Context as _, Result, bail};
 
 use crate::{
     catalog::{Catalog, Item},
+    lock::Origins,
     project::Project,
-    source::Source,
+    source::{Location, Source},
 };
 
 /// Los catálogos del proyecto, por prioridad.
 pub struct Registry {
     catalogs: Vec<(String, Catalog)>,
     /// El nombre y el origen de cada uno.
-    sources: Vec<(String, String)>,
+    sources: Vec<(String, Location)>,
     /// Cuántos de esos estaban declarados en el proyecto.
     known: usize,
 }
@@ -25,9 +26,6 @@ pub struct Found<'a> {
     pub catalog: &'a str,
     pub source: &'a Catalog,
 }
-
-/// De qué catálogo sale cada ítem, cuando no decide el orden.
-type Origins = BTreeMap<String, String>;
 
 /// Un ítem como se escribe en la terminal.
 #[derive(Debug, PartialEq)]
@@ -47,7 +45,7 @@ impl<'a> Reference<'a> {
                 Some((catalog, item)) if !catalog.is_empty() && !item.is_empty() => {
                     Ok(Self::Named(catalog, item))
                 }
-                _ => bail!("`{text}` no es válido; se escribe `@catalogo/item`"),
+                _ => bail!("`{text}` no es válido; formato: `@catalogo/item`"),
             };
         }
         // Los nombres dentro de un catálogo tienen a lo sumo una barra.
@@ -62,18 +60,21 @@ impl<'a> Reference<'a> {
                     .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
         };
         if item.is_empty() || !repository.split('/').all(valid) {
-            bail!("`{text}` no es válido; se escribe `dueño/repo/item`");
+            bail!("`{text}` no es válido; formato: `dueño/repo/item`");
         }
         Ok(Self::GitHub(repository, item))
     }
 }
 
 /// El nombre con el que está declarado un repo de GitHub.
-fn declared<'a>(sources: &'a [(String, String)], repository: &str) -> Option<&'a str> {
+fn declared<'a>(sources: &'a [(String, Location)], repository: &str) -> Option<&'a str> {
     sources
         .iter()
         .find(|(_, source)| {
-            source.strip_prefix("github:").is_some_and(|address| {
+            let Location::Address(address) = source else {
+                return false;
+            };
+            address.strip_prefix("github:").is_some_and(|address| {
                 let address = address.split('#').next().unwrap_or_default();
                 address.eq_ignore_ascii_case(repository)
             })
@@ -90,15 +91,12 @@ impl Registry {
             if let Reference::GitHub(repository, _) = Reference::parse(name)?
                 && declared(&sources, repository).is_none()
             {
-                sources.push((repository.to_owned(), format!("github:{repository}")));
+                let address = Location::Address(format!("github:{repository}"));
+                sources.push((repository.to_owned(), address));
             }
         }
         if sources.is_empty() {
-            bail!(
-                "el proyecto no tiene catálogos. Se puede instalar directo de GitHub con \
-                 `gpui-registry add dueño/repo/item`, o declararlos en gpui-registry.toml:\n\n\
-                 [catalogs]\nbase = \"github:dueño/repo\""
-            );
+            bail!("no hay catálogos en gpui-registry.toml");
         }
         let mut catalogs = Vec::new();
         for (name, source) in &sources {
@@ -115,7 +113,7 @@ impl Registry {
     }
 
     /// Los catálogos que se nombraron sin estar declarados, y de dónde salen.
-    pub fn undeclared(&self) -> &[(String, String)] {
+    pub fn undeclared(&self) -> &[(String, Location)] {
         &self.sources[self.known..]
     }
 
@@ -224,7 +222,7 @@ impl Registry {
                 bail!("`{name}` es ambiguo; opciones: {}", matches.join(", "));
             }
         }
-        bail!("no existe `{name}`; `gpui-registry list` muestra lo disponible")
+        bail!("no existe `{name}`")
     }
 
     fn visit<'a>(
@@ -266,7 +264,12 @@ mod tests {
     fn registry(catalogs: &[Fixture]) -> Registry {
         let sources: Vec<_> = catalogs
             .iter()
-            .map(|(name, _)| (name.to_string(), format!("github:{name}/ui#v1")))
+            .map(|(name, _)| {
+                (
+                    name.to_string(),
+                    Location::Address(format!("github:{name}/ui#v1")),
+                )
+            })
             .collect();
         let catalogs = catalogs
             .iter()
@@ -279,7 +282,7 @@ mod tests {
                     })
                     .collect();
                 std::fs::write(folder.path().join("catalog.toml"), index).unwrap();
-                let source = Source::open(".", folder.path()).unwrap();
+                let source = Source::open(&Location::Address(".".into()), folder.path()).unwrap();
                 (name.to_string(), Catalog::load(source).unwrap())
             })
             .collect();

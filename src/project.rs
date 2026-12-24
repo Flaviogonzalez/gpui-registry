@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     fs,
     io::ErrorKind,
     ops::Range,
@@ -10,7 +9,11 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use crate::catalog::{Dependency, normalize};
+use crate::{
+    catalog::Dependency,
+    lock::Lock,
+    source::{Location, normalize},
+};
 
 const CONFIG: &str = "gpui-registry.toml";
 const LOCK: &str = "gpui-registry.lock";
@@ -43,16 +46,13 @@ impl Project {
             };
             let manifest: toml::Table = manifest.parse().context("Cargo.toml no es válido")?;
             if !manifest.contains_key("package") {
-                bail!(
-                    "{} es un workspace; entrar a uno de sus paquetes",
-                    root.display()
-                );
+                bail!("{} es un workspace, no un paquete", root.display());
             }
             return Ok(Self {
                 root: root.to_path_buf(),
             });
         }
-        bail!("no hay un Cargo.toml en esta carpeta ni en las de arriba")
+        bail!("no se encontró Cargo.toml")
     }
 
     pub fn root(&self) -> &Path {
@@ -60,13 +60,13 @@ impl Project {
     }
 
     /// Los catálogos declarados y de dónde salen, en el orden en que están escritos.
-    pub fn catalogs(&self) -> Result<Vec<(String, String)>> {
+    pub fn catalogs(&self) -> Result<Vec<(String, Location)>> {
         let config = read_optional(&self.root.join(CONFIG))?;
         config.map_or(Ok(Vec::new()), |config| parse_catalogs(&config))
     }
 
     /// Declara catálogos al final de `gpui-registry.toml`, y lo crea si falta.
-    pub fn add_catalogs(&self, catalogs: &[(String, String)]) -> Result<()> {
+    pub fn add_catalogs(&self, catalogs: &[(String, Location)]) -> Result<()> {
         if catalogs.is_empty() {
             return Ok(());
         }
@@ -79,29 +79,30 @@ impl Project {
         }
         let lines: String = catalogs
             .iter()
-            .map(|(name, source)| format!("{name:?} = {source:?}\n"))
-            .collect();
+            .map(|(name, location)| {
+                Ok(format!("{name:?} = {}\n", toml::Value::try_from(location)?))
+            })
+            .collect::<Result<_>>()?;
         config.push_str(&lines);
         // El archivo puede estar escrito de una forma que no admita agregar al final.
         if !parse_catalogs(&config).is_ok_and(|catalogs| catalogs == expected) {
-            bail!("no se pudo editar {CONFIG}; falta agregar en `catalogs`:\n{lines}");
+            bail!("no se pudo agregar a `catalogs` en {CONFIG}:\n{lines}");
         }
         write(&path, &config)?;
         print!("{CONFIG}: se agregó {lines}");
         Ok(())
     }
 
-    /// De qué catálogo salió cada ítem instalado.
-    pub fn installed(&self) -> Result<BTreeMap<String, String>> {
+    pub fn lock(&self) -> Result<Lock> {
         let lock = read_optional(&self.root.join(LOCK))?.unwrap_or_default();
-        toml::from_str(&lock).with_context(|| format!("{LOCK} no es válido"))
+        Lock::parse(&lock).with_context(|| format!("{LOCK} no es válido"))
     }
 
-    pub fn set_installed(&self, installed: &BTreeMap<String, String>) -> Result<()> {
-        let lock = toml::to_string(installed)?;
+    pub fn set_lock(&self, lock: &Lock) -> Result<()> {
+        let lock = toml::to_string(lock)?;
         write(
             &self.root.join(LOCK),
-            &format!("# Lo escribe gpui-registry: de qué catálogo salió cada ítem.\n{lock}"),
+            &format!("# Generado por gpui-registry.\n{lock}"),
         )
     }
 
@@ -159,9 +160,9 @@ impl Project {
         let calls: String = lines.iter().map(|line| format!("    {line}\n")).collect();
         let Some(body) = init_body(&source) else {
             if source.contains("fn init(") {
-                bail!("no se pudo leer `init` en src/ui/mod.rs; falta agregarle:\n{calls}");
+                bail!("no se pudo agregar a `init` en src/ui/mod.rs:\n{calls}");
             }
-            let docs = "/// Llamar una vez al arrancar, antes de abrir ventanas.";
+            let docs = "/// Inicializa los componentes. Se llama antes de abrir ventanas.";
             let function = format!("{docs}\npub fn init(cx: &mut gpui::App) {{\n{calls}}}\n");
             write(&path, &format!("{source}\n{function}"))?;
             return Ok(true);
@@ -190,7 +191,7 @@ impl Project {
             }
             return Ok(());
         }
-        println!("No hay src/lib.rs ni src/main.rs: falta declarar `mod ui;` en el crate.");
+        println!("No se encontró src/lib.rs ni src/main.rs; `mod ui;` quedó sin declarar.");
         Ok(())
     }
 
@@ -222,14 +223,14 @@ impl Project {
     }
 
     pub fn check(&self) -> Result<()> {
-        println!("Verificando con cargo check…");
+        println!("Corriendo cargo check…");
         let status = self
             .cargo("check")
             .arg("--quiet")
             .status()
             .context("no se pudo ejecutar cargo")?;
         if !status.success() {
-            bail!("los archivos se copiaron, pero el proyecto no compila");
+            bail!("el proyecto no compila");
         }
         println!("Listo.");
         Ok(())
@@ -243,15 +244,17 @@ impl Project {
     }
 }
 
-fn parse_catalogs(config: &str) -> Result<Vec<(String, String)>> {
+fn parse_catalogs(config: &str) -> Result<Vec<(String, Location)>> {
     let config: Config =
         toml::from_str(config).with_context(|| format!("{CONFIG} no es válido"))?;
     config
         .catalogs
         .into_iter()
-        .map(|(name, source)| match source {
-            toml::Value::String(source) => Ok((name, source)),
-            _ => bail!("{CONFIG}: `{name}` tiene que ser un texto"),
+        .map(|(name, location)| match location.try_into() {
+            Ok(location) => Ok((name, location)),
+            Err(_) => bail!(
+                "{CONFIG}: `{name}` no es un texto ni {{ url = \"…\", token = \"VARIABLE\" }}"
+            ),
         })
         .collect()
 }
@@ -383,21 +386,29 @@ mod tests {
         assert!(project.catalogs().unwrap().is_empty());
         fs::write(
             dir.path().join(CONFIG),
-            "[catalogs]\nz = \"../z\"\na = \"github:a/a\"\n",
+            "[catalogs]\nz = \"../z\"\na = { url = \"https://a.com\", token = \"A\" }\n",
         )
         .unwrap();
-        let expected = [("z", "../z"), ("a", "github:a/a")];
-        assert_eq!(
-            project.catalogs().unwrap(),
-            expected.map(|(name, source)| (name.to_owned(), source.to_owned()))
-        );
+        let catalogs = project.catalogs().unwrap();
+        assert_eq!(catalogs[0], ("z".into(), Location::Address("../z".into())));
+        assert_eq!(catalogs[1].0, "a");
+        assert!(matches!(catalogs[1].1, Location::Web(_)));
+
+        for wrong in ["1", "{ url = \"https://a.com\", tokn = \"A\" }"] {
+            fs::write(
+                dir.path().join(CONFIG),
+                format!("[catalogs]\na = {wrong}\n"),
+            )
+            .unwrap();
+            assert!(project.catalogs().is_err(), "{wrong}");
+        }
     }
 
     #[test]
     fn adds_catalogs_without_touching_the_rest() {
         let (dir, project) = project();
         let path = dir.path().join(CONFIG);
-        let new = [("a/ui".to_owned(), "github:a/ui".to_owned())];
+        let new = [("a/ui".to_owned(), Location::Address("github:a/ui".into()))];
         project.add_catalogs(&new).unwrap();
         assert_eq!(project.catalogs().unwrap(), new);
 
@@ -417,10 +428,12 @@ mod tests {
     #[test]
     fn remembers_what_is_installed() {
         let (_dir, project) = project();
-        assert!(project.installed().unwrap().is_empty());
-        let installed = BTreeMap::from([("ui/a".to_owned(), "acme".to_owned())]);
-        project.set_installed(&installed).unwrap();
-        assert_eq!(project.installed().unwrap(), installed);
+        assert_eq!(project.lock().unwrap(), Lock::default());
+        let mut lock = Lock::default();
+        lock.items.insert("ui/a".into(), "acme".into());
+        lock.record("ui/a.rs", "1");
+        project.set_lock(&lock).unwrap();
+        assert_eq!(project.lock().unwrap(), lock);
     }
 
     #[test]
@@ -457,7 +470,7 @@ mod tests {
         assert_eq!(
             project.read("mod.rs").unwrap().unwrap(),
             "#![allow(dead_code, unused_imports)]\npub mod a;\npub mod b;\n\n\
-             /// Llamar una vez al arrancar, antes de abrir ventanas.\n\
+             /// Inicializa los componentes. Se llama antes de abrir ventanas.\n\
              pub fn init(cx: &mut gpui::App) {\n    // a::init(cx);\n    if true {\n    }\n    \
              b::init(cx);\n}\n"
         );

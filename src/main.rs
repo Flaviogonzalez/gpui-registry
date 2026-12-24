@@ -1,15 +1,19 @@
 mod catalog;
+mod lock;
 mod project;
 mod registry;
 mod source;
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use lock::Change;
 use project::{Project, Written};
 use registry::Registry;
 
-/// Copia código de catálogos de GPUI al proyecto. El código copiado es del proyecto.
+/// Copia código de catálogos de GPUI al proyecto.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -19,18 +23,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Lista lo disponible en los catálogos del proyecto.
+    /// Lista los ítems disponibles.
     List,
-    /// Copia ítems y lo que necesitan. No pisa archivos modificados.
+    /// Copia ítems con sus requisitos.
     Add {
-        /// `button`, `components/button`, `@catalogo/button` o `dueño/repo/button`.
+        /// `item`, `@catalogo/item` o `dueño/repo/item`.
         #[arg(required = true)]
         items: Vec<String>,
-        /// Reemplaza también los archivos modificados.
+        /// Reemplaza los archivos modificados.
         #[arg(long)]
         overwrite: bool,
     },
-    /// Muestra qué cambiaría `add --overwrite`. Sin nombres, revisa todo lo instalado.
+    /// Compara lo instalado con los catálogos.
     Diff { items: Vec<String> },
 }
 
@@ -60,25 +64,40 @@ fn list(registry: &Registry) {
 }
 
 fn add(registry: &Registry, project: &Project, names: &[String], overwrite: bool) -> Result<()> {
-    let mut installed = project.installed()?;
-    let found = registry.resolve(names, &installed)?;
-    project.add_catalogs(registry.undeclared())?;
-    let mut kept = false;
-    let (mut added, mut removed) = (Vec::new(), Vec::new());
+    let mut lock = project.lock()?;
+    let found = registry.resolve(names, &lock.items)?;
+    // Se lee todo antes de escribir: si falta permiso para un archivo, el proyecto queda como estaba.
+    let mut sources = Vec::new();
     for found in &found {
         for file in &found.item.files {
-            let label = match project.write(file, &found.source.read(file)?, overwrite)? {
+            sources.push(found.source.read(file)?);
+        }
+    }
+    let mut sources = sources.iter();
+    project.add_catalogs(registry.undeclared())?;
+    let (mut added, mut removed) = (Vec::new(), Vec::new());
+    for found in &found {
+        for (file, source) in found.item.files.iter().zip(&mut sources) {
+            let written = project.write(file, source, overwrite)?;
+            if written != Written::Kept {
+                lock.record(file, source);
+            }
+            let label = match written {
                 Written::Created => "nuevo",
                 Written::Replaced => "reemplazado",
                 Written::Same => "sin cambios",
                 Written::Kept => {
-                    kept = true;
-                    "modificado, no se toca"
+                    let local = project.read(file)?.unwrap_or_default();
+                    match lock.change(file, &local, source) {
+                        Some(Change::Catalog) => "desactualizado",
+                        _ => "modificado",
+                    }
                 }
             };
             println!("src/ui/{file} ({}): {label}", found.catalog);
         }
-        let new = installed
+        let new = lock
+            .items
             .insert(found.id.to_owned(), found.catalog.to_owned())
             .is_none();
         if let Some(line) = found.item.init.as_deref()
@@ -89,7 +108,7 @@ fn add(registry: &Registry, project: &Project, names: &[String], overwrite: bool
         }
     }
     let created = project.add_inits(&added)?;
-    project.set_installed(&installed)?;
+    project.set_lock(&lock)?;
     if found.iter().any(|found| !found.item.files.is_empty()) {
         project.link_ui()?;
     }
@@ -98,28 +117,24 @@ fn add(registry: &Registry, project: &Project, names: &[String], overwrite: bool
             project.add_crate(name, dependency)?;
         }
     }
-    if kept {
-        println!("\n`gpui-registry diff` muestra las diferencias de los archivos modificados.");
-    }
-
     if created {
-        println!("\nAl arrancar la app, antes de abrir ventanas:\n    ui::init(cx);");
+        println!("src/ui/mod.rs: se creó `ui::init`");
     }
     for line in &removed {
-        println!("\n`ui::init` no tiene `{line}`. Si no se necesita, puede dejarse comentada.");
+        println!("src/ui/mod.rs: `ui::init` no tiene `{line}`");
     }
     println!();
     project.check()
 }
 
 fn diff(registry: &Registry, project: &Project, names: &[String]) -> Result<()> {
-    let installed = project.installed()?;
+    let lock = project.lock()?;
     let found = if names.is_empty() {
-        registry.resolve(&installed.keys().cloned().collect::<Vec<_>>(), &installed)?
+        registry.resolve(&lock.items.keys().cloned().collect::<Vec<_>>(), &lock.items)?
     } else {
-        registry.resolve(names, &installed)?
+        registry.resolve(names, &lock.items)?
     };
-    let mut changed = false;
+    let mut changes = BTreeMap::<Change, String>::new();
     for found in found {
         for file in &found.item.files {
             // Lo que no está instalado no es una diferencia.
@@ -127,22 +142,32 @@ fn diff(registry: &Registry, project: &Project, names: &[String]) -> Result<()> 
                 continue;
             };
             let latest = found.source.read(file)?;
-            if local != latest {
-                changed = true;
-                print!(
-                    "{}",
-                    similar::TextDiff::from_lines(&local, &latest)
-                        .unified_diff()
-                        .header(
-                            &format!("src/ui/{file}"),
-                            &format!("{}:{file}", found.catalog)
-                        )
-                );
+            if let Some(change) = lock.change(file, &local, &latest) {
+                let diff = similar::TextDiff::from_lines(&local, &latest)
+                    .unified_diff()
+                    .header(
+                        &format!("src/ui/{file}"),
+                        &format!("{}:{file}", found.catalog),
+                    )
+                    .to_string();
+                changes.entry(change).or_default().push_str(&diff);
             }
         }
     }
-    if !changed {
+    if changes.is_empty() {
         println!("Sin diferencias.");
+    }
+    for (index, (change, diffs)) in changes.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        let title = match change {
+            Change::Catalog => "Cambios del catálogo",
+            Change::Project => "Cambios del proyecto",
+            Change::Both => "Cambios de ambos",
+            Change::Unknown => "Versión instalada desconocida",
+        };
+        print!("# {title}\n\n{diffs}");
     }
     Ok(())
 }

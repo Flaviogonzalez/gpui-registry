@@ -1,28 +1,29 @@
 # gpui-registry
 
-Copia código de catálogos de [GPUI](https://github.com/zed-industries/gpui) al proyecto, al estilo de shadcn/ui: queda en `src/ui` y se edita como cualquier otro. El programa no trae componentes; salen de los catálogos que indique cada aplicación.
-
-## Uso
+Copia componentes de [GPUI](https://github.com/zed-industries/gpui) a `src/ui`, al estilo de shadcn/ui.
 
 ```sh
 cargo install --path .
 ```
 
-Junto al `Cargo.toml` de la aplicación, `gpui-registry.toml` indica los catálogos:
+## Catálogos
+
+Se declaran en `gpui-registry.toml`, junto al `Cargo.toml` de la aplicación:
 
 ```toml
 [catalogs]
 base = "github:dueño/gpui-catalog"
 acme = "../acme-ui"
+pago = { url = "https://ui.ejemplo.com/r", token = "EJEMPLO_TOKEN" }
 ```
 
-Cada uno puede ser:
+- **Git:** `github:dueño/repo` o una dirección `https://`, `ssh://`, `git@` o `file://`. Admite `#rama` o `#etiqueta`, y usa las credenciales de `git`.
+- **Carpeta:** una ruta relativa al proyecto.
+- **Página:** [`{ url, token }`](#catálogo-en-una-página).
 
-- `github:dueño/repo`;
-- una dirección de git (`https://`, `ssh://`, `git@` o `file://`);
-- una carpeta, relativa al proyecto.
+Si varios catálogos tienen el mismo ítem, se usa el ya instalado; si no hay, el del primer catálogo de la lista.
 
-Los dos primeros admiten `#rama` o `#etiqueta`. Se bajan con `git` en cada comando, con el acceso que ya tenga configurado.
+## Comandos
 
 ```sh
 gpui-registry list
@@ -32,37 +33,27 @@ gpui-registry add dueño/repo/button
 gpui-registry diff
 ```
 
-`add` copia los ítems y lo que necesitan, declara los módulos, agrega las dependencias que falten y corre `cargo check`. No pisa los archivos modificados, salvo con `--overwrite`.
+`add` copia los ítems con sus requisitos, declara los módulos, agrega las dependencias y corre `cargo check`. Los archivos modificados se conservan, salvo con `--overwrite`.
 
-Algunos ítems necesitan registrar algo al arrancar, como las teclas del input. `add` junta esas llamadas en `ui::init`, dentro de `src/ui/mod.rs`, y la aplicación la llama una sola vez antes de abrir ventanas:
+Con `dueño/repo/item`, `add` también declara el catálogo en `gpui-registry.toml`.
+
+Si un ítem necesita inicializarse, `add` agrega su llamada a `ui::init`, en `src/ui/mod.rs`. La aplicación la llama antes de abrir ventanas:
 
 ```rust
 ui::init(cx);
 ```
 
-La función se puede editar: `add` solo suma al final las líneas de los ítems nuevos. Si falta la de uno que ya estaba, avisa sin reponerla.
+### Diferencias
 
-`diff` compara lo instalado con los catálogos. Las líneas con `+` son las que traería `add --overwrite`.
+`diff` agrupa las diferencias según quién cambió el archivo desde que se instaló: el catálogo, el proyecto o ambos. Las líneas con `+` son del catálogo y las líneas con `-`, del proyecto.
 
-### Cómo se nombra un ítem
+`add --overwrite` reemplaza los archivos del ítem y los de sus requisitos.
 
-- `button` o `components/button`: del primer catálogo que lo tenga.
-- `@acme/button`: del catálogo declarado como `acme`.
-- `dueño/repo/button`: de ese repo de GitHub, sin declararlo antes. `add` lo agrega al final de `gpui-registry.toml`, y crea el archivo si falta.
+`gpui-registry.lock` guarda el catálogo de cada ítem y el hash de cada archivo al instalarse.
 
-## Varios catálogos
+## Formato de un catálogo
 
-Un ítem puede necesitar otros de cualquier catálogo del proyecto. Cuando varios tienen el mismo, se usa:
-
-1. el que se pida, como en `@acme/button`;
-2. si no, el que ya esté instalado;
-3. si no, el primero de `gpui-registry.toml`.
-
-`gpui-registry.lock` anota de qué catálogo salió cada ítem. Conviene subirlo al repo junto con el código.
-
-## Hacer un catálogo
-
-Es una carpeta o un repo con un `catalog.toml` en la raíz. Cada entrada se llama `tipo/nombre`, con una sola barra, y todos los campos son opcionales salvo `description`:
+Es una carpeta o un repo con un `catalog.toml` en la raíz:
 
 ```toml
 ["themes/acme"]
@@ -76,12 +67,22 @@ description = "Dirección de escritura de cada carácter."
 crates.unicode-bidi = { version = "0.3" }
 ```
 
-- `files`: rutas dentro del catálogo; en el proyecto quedan igual, dentro de `src/ui`.
-- `requires`: ítems que se instalan antes.
-- `crates`: dependencias de Cargo, con `version` y `features`.
-- `init`: línea que `add` suma a `ui::init`, con la ruta desde `src/ui`.
+Cada ítem se llama `tipo/nombre`, con cualquier tipo. Solo `description` es obligatorio.
 
-El tipo es libre y solo agrupa. En `add`, `button` alcanza para `components/button`; si hay varios tipos con ese nombre, se usa el que ya incluya a los demás.
+- `files`: archivos que se copian a `src/ui`, con la misma ruta.
+- `requires`: ítems que se instalan antes, de cualquier catálogo del proyecto.
+- `crates`: dependencias de Cargo, con `version` y `features`.
+- `init`: línea para `ui::init`, con rutas desde `src/ui`.
+
+`button` equivale a `components/button`. Si varios tipos comparten el nombre, se elige el que requiere a los demás.
+
+### Catálogo en una página
+
+La página sirve los archivos del catálogo desde `url`, empezando por `<url>/catalog.toml`. Requiere `https`, salvo en `localhost`.
+
+`token` es opcional y contiene el nombre de una variable de entorno. Su valor se envía en cada pedido como `Authorization: Bearer <token>`. El servidor responde 200 con el archivo, o 401 o 403 si falta permiso.
+
+Cada archivo se pide por separado, así que el permiso puede variar por ítem.
 
 ## Licencia
 

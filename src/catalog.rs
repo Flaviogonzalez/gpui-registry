@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Component, Path},
 };
 
@@ -38,13 +37,13 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn load(source: Source) -> Result<Self> {
-        let index = read(source.path(), "catalog.toml")?;
+        let index = source.read("catalog.toml")?;
         let items: BTreeMap<String, Item> =
             toml::from_str(&index).context("catalog.toml no es válido")?;
         for (id, item) in &items {
             // Con más barras se confundiría con `dueño/repo/item`.
             if id.starts_with('@') || id.matches('/').count() > 1 {
-                bail!("`{id}` no es un nombre válido; se escribe `tipo/nombre`");
+                bail!("`{id}` no es un nombre válido; formato: `tipo/nombre`");
             }
             for file in &item.files {
                 // Un catálogo ajeno no puede escribir fuera de `src/ui`.
@@ -72,29 +71,16 @@ impl Catalog {
     }
 
     pub fn read(&self, file: &str) -> Result<String> {
-        read(self.source.path(), file)
+        self.source.read(file)
     }
-}
-
-fn read(root: &Path, file: &str) -> Result<String> {
-    let path = root.join(file);
-    let error = || format!("no se pudo leer {}", path.display());
-    // Un enlace no puede traer archivos de fuera del catálogo.
-    let real = path.canonicalize().with_context(error)?;
-    if !real.starts_with(root.canonicalize()?) {
-        bail!("{file} apunta fuera del catálogo");
-    }
-    Ok(normalize(fs::read_to_string(real).with_context(error)?))
-}
-
-/// Git puede dejar CRLF en Windows; no cuenta como diferencia.
-pub fn normalize(text: String) -> String {
-    text.replace("\r\n", "\n")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::source::Location;
 
     #[test]
     fn rejects_invalid_names_and_paths_outside_ui() {
@@ -105,13 +91,13 @@ mod tests {
                 format!("[a]\ndescription = ''\nfiles = ['{file}']\n"),
             )
             .unwrap();
-            Catalog::load(Source::open(".", folder.path()).unwrap())
+            Catalog::load(Source::open(&Location::Address(".".into()), folder.path()).unwrap())
         };
         assert!(load("a/b.rs").is_ok());
         for id in ["@a/b", "a/b/c"] {
             let index = format!("['{id}']\ndescription = ''\n");
             fs::write(folder.path().join("catalog.toml"), index).unwrap();
-            let source = Source::open(".", folder.path()).unwrap();
+            let source = Source::open(&Location::Address(".".into()), folder.path()).unwrap();
             assert!(Catalog::load(source).is_err(), "{id}");
         }
         for file in ["../main.rs", "/tmp/a.rs", "C:/a.rs", r"a\..\b.rs", "a.toml"] {

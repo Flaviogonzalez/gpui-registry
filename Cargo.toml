@@ -9,6 +9,8 @@ description = "Copia código de catálogos de GPUI al proyecto."
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.11.3"
 similar = "2"
 tempfile = "3"
 toml = { version = "0.9", features = ["preserve_order"] }
+ureq = "3"
