@@ -27,6 +27,8 @@ pub struct Dependency {
     pub version: String,
     #[serde(default)]
     pub features: Vec<String>,
+    /// El sistema que la usa, como en Cargo: `cfg(windows)`.
+    pub target: Option<String>,
 }
 
 /// El contenido de un `catalog.toml`, con cada ítem por su `tipo/nombre`.

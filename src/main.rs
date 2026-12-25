@@ -96,6 +96,7 @@ fn add(registry: &Registry, project: &Project, names: &[String], overwrite: bool
             };
             println!("src/ui/{file} ({}): {label}", found.catalog);
         }
+        project.declare_modules(&found.item.files)?;
         let new = lock
             .items
             .insert(found.id.to_owned(), found.catalog.to_owned())

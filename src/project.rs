@@ -124,14 +124,20 @@ impl Project {
         if matches!(written, Written::Created | Written::Replaced) {
             write(&self.ui().join(file), latest)?;
         }
-        self.declare_modules(file)?;
         Ok(written)
     }
 
-    /// Declara `a/b.rs` en `a/mod.rs`, y `a` en el `mod.rs` de `ui`.
-    fn declare_modules(&self, file: &str) -> Result<()> {
+    /// Declara los módulos de un ítem: `a/b.rs` en `a/mod.rs`, y `a` en el `mod.rs` de `ui`.
+    pub fn declare_modules(&self, files: &[String]) -> Result<()> {
+        for file in files {
+            self.declare_module(module_path(file, files))?;
+        }
+        Ok(())
+    }
+
+    fn declare_module(&self, module: &str) -> Result<()> {
         let mut folder = self.ui();
-        for part in file.split('/') {
+        for part in module.split('/') {
             let module = part.trim_end_matches(".rs");
             let path = folder.join("mod.rs");
             let source = read_optional(&path)?.unwrap_or_else(|| {
@@ -202,6 +208,13 @@ impl Project {
             .get("dependencies")
             .and_then(|dependencies| dependencies.get(name))
             .is_some();
+        let present = present
+            || dependency.target.as_ref().is_some_and(|target| {
+                manifest
+                    .get("target")
+                    .and_then(|targets| targets.get(target)?.get("dependencies")?.get(name))
+                    .is_some()
+            });
         if present {
             return Ok(());
         }
@@ -209,6 +222,9 @@ impl Project {
         command.arg(format!("{name}@{}", dependency.version));
         if !dependency.features.is_empty() {
             command.args(["--features", &dependency.features.join(",")]);
+        }
+        if let Some(target) = &dependency.target {
+            command.args(["--target", target]);
         }
         command.arg("--quiet");
         if !command
@@ -242,6 +258,19 @@ impl Project {
         command.arg(subcommand).current_dir(&self.root);
         command
     }
+}
+
+/// El módulo que hay que declarar para un archivo. Los de un módulo que el ítem trae entero, con su
+/// `a/mod.rs` o su `a.rs`, ya están declarados ahí.
+fn module_path<'a>(file: &'a str, files: &[String]) -> &'a str {
+    file.match_indices('/')
+        .map(|(end, _)| &file[..end])
+        .find(|folder| {
+            [format!("{folder}/mod.rs"), format!("{folder}.rs")]
+                .iter()
+                .any(|module| files.contains(module))
+        })
+        .unwrap_or(file)
 }
 
 fn parse_catalogs(config: &str) -> Result<Vec<(String, Location)>> {
@@ -440,7 +469,7 @@ mod tests {
     fn declares_each_module_once() {
         let (_dir, project) = project();
         for file in ["base/a.rs", "base/b.rs", "a.rs", "a.rs"] {
-            project.write(file, "", false).unwrap();
+            project.declare_modules(&[file.into()]).unwrap();
         }
         assert_eq!(
             project.read("mod.rs").unwrap().unwrap(),
@@ -453,9 +482,52 @@ mod tests {
     }
 
     #[test]
+    fn a_module_declares_its_own_files() {
+        let (_dir, project) = project();
+        let files = [
+            "base/dock/mod.rs",
+            "base/dock/state.rs",
+            "base/dock/tabs/bar.rs",
+            "base/motion.rs",
+            "base/motion/curve.rs",
+            "base/a.rs",
+        ]
+        .map(String::from);
+        for file in &files {
+            project.write(file, "// catálogo\n", false).unwrap();
+        }
+        project.declare_modules(&files).unwrap();
+        assert_eq!(
+            project.read("base/mod.rs").unwrap().unwrap(),
+            "pub mod dock;\npub mod motion;\npub mod a;\n"
+        );
+        for file in ["base/dock/mod.rs", "base/motion.rs"] {
+            assert_eq!(project.read(file).unwrap().unwrap(), "// catálogo\n");
+        }
+        assert_eq!(project.read("base/motion/mod.rs").unwrap(), None);
+    }
+
+    #[test]
+    fn respects_a_crate_declared_for_its_target() {
+        let (dir, project) = project();
+        let manifest = "[package]\nname = \"a\"\n[target.'cfg(windows)'.dependencies]\nw = \"1\"\n";
+        fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+        let dependency = Dependency {
+            version: "2".into(),
+            features: Vec::new(),
+            target: Some("cfg(windows)".into()),
+        };
+        project.add_crate("w", &dependency).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("Cargo.toml")).unwrap(),
+            manifest
+        );
+    }
+
+    #[test]
     fn builds_init_and_keeps_edits() {
         let (dir, project) = project();
-        project.write("a.rs", "", false).unwrap();
+        project.declare_modules(&["a.rs".into()]).unwrap();
         assert!(!project.add_inits(&[]).unwrap());
         assert!(project.add_inits(&["a::init(cx);"]).unwrap());
         let path = dir.path().join("src/ui/mod.rs");
@@ -465,7 +537,7 @@ mod tests {
         );
         fs::write(&path, edited).unwrap();
 
-        project.write("b.rs", "", false).unwrap();
+        project.declare_modules(&["b.rs".into()]).unwrap();
         assert!(!project.add_inits(&["b::init(cx);"]).unwrap());
         assert_eq!(
             project.read("mod.rs").unwrap().unwrap(),
