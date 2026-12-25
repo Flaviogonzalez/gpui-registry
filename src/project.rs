@@ -1,4 +1,6 @@
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     ops::Range,
@@ -11,61 +13,98 @@ use serde::Deserialize;
 
 use crate::{
     catalog::Dependency,
-    lock::Lock,
+    lock::{Change, Lock},
     source::{Location, normalize},
 };
 
 const CONFIG: &str = "gpui-registry.toml";
 const LOCK: &str = "gpui-registry.lock";
 
+/// The `src/main.rs` of `cargo new`.
+const NEW_MAIN: &str = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
+const STARTER: &str = include_str!("starter.rs.txt");
+
 pub struct Project {
     root: PathBuf,
+    /// The files written besides the ones of the catalogs, and whether each one is new.
+    changes: RefCell<BTreeMap<String, bool>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    // `Table` conserva el orden del archivo, que es la prioridad.
+    // `Table` keeps the order of the file, which is the priority.
     catalogs: toml::Table,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Written {
     Created,
+    /// The project had not changed it.
+    Updated,
+    /// The changes of the project were discarded.
     Replaced,
     Same,
-    Kept,
+    Kept(Change),
 }
 
 impl Project {
-    /// El paquete de Cargo que contiene `from`.
+    /// The Cargo package that contains `from`.
     pub fn find(from: &Path) -> Result<Self> {
         for root in from.ancestors() {
             let Some(manifest) = read_optional(&root.join("Cargo.toml"))? else {
                 continue;
             };
-            let manifest: toml::Table = manifest.parse().context("Cargo.toml no es válido")?;
+            let manifest: toml::Table = manifest.parse().context("invalid Cargo.toml")?;
             if !manifest.contains_key("package") {
-                bail!("{} es un workspace, no un paquete", root.display());
+                bail!("{} is a workspace, not a package", root.display());
             }
-            return Ok(Self {
-                root: root.to_path_buf(),
-            });
+            return Ok(Self::new(root));
         }
-        bail!("no se encontró Cargo.toml")
+        bail!("no Cargo.toml found; `cargo new` creates a project")
+    }
+
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            changes: RefCell::default(),
+        }
+    }
+
+    /// The files that were created and the ones that were edited, without those of the catalogs.
+    pub fn changes(&self) -> (Vec<String>, Vec<String>) {
+        let changes = self.changes.borrow();
+        let files = |new| {
+            let files = changes.iter().filter(move |(_, is_new)| **is_new == new);
+            files.map(|(file, _)| file.clone()).collect()
+        };
+        (files(true), files(false))
+    }
+
+    fn edit(&self, path: &Path, text: &str) -> Result<()> {
+        let new = !path.exists();
+        write(path, text)?;
+        self.record(path, new);
+        Ok(())
+    }
+
+    fn record(&self, path: &Path, new: bool) {
+        let file = path.strip_prefix(&self.root).unwrap_or(path);
+        let file = file.to_string_lossy().replace('\\', "/");
+        self.changes.borrow_mut().entry(file).or_insert(new);
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Los catálogos declarados y de dónde salen, en el orden en que están escritos.
+    /// The declared catalogs and their locations, in the order they are written.
     pub fn catalogs(&self) -> Result<Vec<(String, Location)>> {
         let config = read_optional(&self.root.join(CONFIG))?;
         config.map_or(Ok(Vec::new()), |config| parse_catalogs(&config))
     }
 
-    /// Declara catálogos al final de `gpui-registry.toml`, y lo crea si falta.
+    /// Declares catalogs at the end of `gpui-registry.toml`, creating it if missing.
     pub fn add_catalogs(&self, catalogs: &[(String, Location)]) -> Result<()> {
         if catalogs.is_empty() {
             return Ok(());
@@ -80,54 +119,72 @@ impl Project {
         let lines: String = catalogs
             .iter()
             .map(|(name, location)| {
-                Ok(format!("{name:?} = {}\n", toml::Value::try_from(location)?))
+                let location = toml::Value::try_from(location)?;
+                let bare = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+                Ok(if name.chars().all(bare) {
+                    format!("{name} = {location}\n")
+                } else {
+                    format!("{name:?} = {location}\n")
+                })
             })
             .collect::<Result<_>>()?;
         config.push_str(&lines);
-        // El archivo puede estar escrito de una forma que no admita agregar al final.
+        // The file may be written in a way that does not allow appending.
         if !parse_catalogs(&config).is_ok_and(|catalogs| catalogs == expected) {
-            bail!("no se pudo agregar a `catalogs` en {CONFIG}:\n{lines}");
+            bail!("could not add to `catalogs` in {CONFIG}:\n{lines}");
         }
-        write(&path, &config)?;
-        print!("{CONFIG}: se agregó {lines}");
-        Ok(())
+        self.edit(&path, &config)
     }
 
     pub fn lock(&self) -> Result<Lock> {
         let lock = read_optional(&self.root.join(LOCK))?.unwrap_or_default();
-        Lock::parse(&lock).with_context(|| format!("{LOCK} no es válido"))
+        Lock::parse(&lock).with_context(|| format!("invalid {LOCK}"))
     }
 
     pub fn set_lock(&self, lock: &Lock) -> Result<()> {
         let lock = toml::to_string(lock)?;
         write(
             &self.root.join(LOCK),
-            &format!("# Generado por gpui-registry.\n{lock}"),
+            &format!("# Generated by gpui-registry.\n{lock}"),
         )
     }
 
-    fn ui(&self) -> PathBuf {
-        self.root.join("src/ui")
+    fn source(&self) -> PathBuf {
+        self.root.join("src")
     }
 
     pub fn read(&self, file: &str) -> Result<Option<String>> {
-        read_optional(&self.ui().join(file))
+        read_optional(&self.source().join(file))
     }
 
-    pub fn write(&self, file: &str, latest: &str, overwrite: bool) -> Result<Written> {
+    /// Writes a file of the catalog and records it in `lock`. Files changed in the project are
+    /// kept, unless `overwrite`.
+    pub fn write(
+        &self,
+        file: &str,
+        latest: &str,
+        lock: &mut Lock,
+        overwrite: bool,
+    ) -> Result<Written> {
         let written = match self.read(file)? {
             None => Written::Created,
-            Some(local) if local == latest => Written::Same,
-            Some(_) if overwrite => Written::Replaced,
-            Some(_) => Written::Kept,
+            Some(local) => match lock.change(file, &local, latest) {
+                None => Written::Same,
+                Some(Change::Catalog) => Written::Updated,
+                Some(_) if overwrite => Written::Replaced,
+                Some(change) => Written::Kept(change),
+            },
         };
-        if matches!(written, Written::Created | Written::Replaced) {
-            write(&self.ui().join(file), latest)?;
+        if !matches!(written, Written::Same | Written::Kept(_)) {
+            write(&self.source().join(file), latest)?;
+        }
+        if !matches!(written, Written::Kept(_)) {
+            lock.record(file, latest);
         }
         Ok(written)
     }
 
-    /// Declara los módulos de un ítem: `a/b.rs` en `a/mod.rs`, y `a` en el `mod.rs` de `ui`.
+    /// Declares the modules of an item: `a/b.rs` in the module `a`, and `a` in the crate root.
     pub fn declare_modules(&self, files: &[String]) -> Result<()> {
         for file in files {
             self.declare_module(module_path(file, files))?;
@@ -136,72 +193,88 @@ impl Project {
     }
 
     fn declare_module(&self, module: &str) -> Result<()> {
-        let mut folder = self.ui();
-        for part in module.split('/') {
+        let mut parts = module.split('/');
+        let top = parts.next().unwrap_or_default();
+        self.declare_in_root(top)?;
+        let mut folder = self.source().join(top);
+        for (depth, part) in parts.enumerate() {
             let module = part.trim_end_matches(".rs");
-            let path = folder.join("mod.rs");
+            let path = module_file(&folder);
             let source = read_optional(&path)?.unwrap_or_else(|| {
-                if folder == self.ui() {
-                    // Es normal no usar todo lo que trae un ítem.
-                    "#![allow(dead_code, unused_imports)]\n".into()
+                if depth == 0 {
+                    // Not using everything an item brings is normal.
+                    "#![allow(dead_code, unused_imports, unused_macros)]\n".into()
                 } else {
                     String::new()
                 }
             });
             if !declares(&source, module) {
-                write(&path, &add_module(&source, module))?;
+                self.edit(&path, &add_module(&source, "pub ", module))?;
             }
             folder.push(module);
         }
         Ok(())
     }
 
-    /// Agrega llamadas a la función `init` de `ui`, y la crea si falta. Devuelve si la creó.
-    pub fn add_inits(&self, lines: &[&str]) -> Result<bool> {
-        if lines.is_empty() {
-            return Ok(false);
-        }
-        let path = self.ui().join("mod.rs");
-        let source = read_optional(&path)?.unwrap_or_default();
-        let calls: String = lines.iter().map(|line| format!("    {line}\n")).collect();
-        let Some(body) = init_body(&source) else {
-            if source.contains("fn init(") {
-                bail!("no se pudo agregar a `init` en src/ui/mod.rs:\n{calls}");
-            }
-            let docs = "/// Inicializa los componentes. Se llama antes de abrir ventanas.";
-            let function = format!("{docs}\npub fn init(cx: &mut gpui::App) {{\n{calls}}}\n");
-            write(&path, &format!("{source}\n{function}"))?;
-            return Ok(true);
-        };
-        let (before, after) = source.split_at(body.end);
-        write(&path, &format!("{before}{calls}{after}"))?;
-        Ok(false)
-    }
-
-    /// Si `init` ya tiene la llamada, aunque esté comentada.
-    pub fn has_init(&self, line: &str) -> Result<bool> {
-        let source = self.read("mod.rs")?.unwrap_or_default();
-        Ok(init_body(&source).is_some_and(|body| source[body].contains(line)))
-    }
-
-    /// Declara `ui` en la raíz del crate.
-    pub fn link_ui(&self) -> Result<()> {
-        for (file, declaration) in [("src/lib.rs", "pub mod ui;"), ("src/main.rs", "mod ui;")] {
+    fn declare_in_root(&self, module: &str) -> Result<()> {
+        for (file, visibility) in [("src/lib.rs", "pub "), ("src/main.rs", "")] {
             let path = self.root.join(file);
             let Some(source) = read_optional(&path)? else {
                 continue;
             };
-            if !declares(&source, "ui") {
-                write(&path, &insert_module(&source, declaration))?;
-                println!("{file}: se agregó `{declaration}`");
+            if !declares(&source, module) {
+                let source = if source.lines().any(|line| module_name(line).is_some()) {
+                    add_module(&source, visibility, module)
+                } else {
+                    insert_module(&source, &format!("{visibility}mod {module};"))
+                };
+                self.edit(&path, &source)?;
             }
             return Ok(());
         }
-        println!("No se encontró src/lib.rs ni src/main.rs; `mod ui;` quedó sin declarar.");
         Ok(())
     }
 
-    /// Agrega la dependencia con `cargo add`. Si ya está, respeta la que tiene el proyecto.
+    fn init_file(&self) -> PathBuf {
+        let folder = self.source().join("registry");
+        if folder.join("mod.rs").exists() {
+            folder.join("mod.rs")
+        } else {
+            folder.with_extension("rs")
+        }
+    }
+
+    /// Adds calls to `registry::init`, creating it if missing. Returns whether it did.
+    pub fn add_inits(&self, lines: &[&str]) -> Result<bool> {
+        if lines.is_empty() {
+            return Ok(false);
+        }
+        let path = self.init_file();
+        let source = read_optional(&path)?.unwrap_or_default();
+        let calls: String = lines.iter().map(|line| format!("    {line}\n")).collect();
+        let Some(body) = init_body(&source) else {
+            if source.contains("fn init(") {
+                bail!("could not add to `init` in {}:\n{calls}", path.display());
+            }
+            let gap = if source.is_empty() { "" } else { "\n" };
+            let docs = "/// Initializes the installed items. Call it before opening windows.";
+            let function = format!("{docs}\npub fn init(cx: &mut gpui::App) {{\n{calls}}}\n");
+            self.edit(&path, &format!("{source}{gap}{function}"))?;
+            self.declare_in_root("registry")?;
+            return Ok(true);
+        };
+        let (before, after) = source.split_at(body.end);
+        self.edit(&path, &format!("{before}{calls}{after}"))?;
+        Ok(false)
+    }
+
+    /// Whether `registry::init` already has the call, even commented out.
+    pub fn has_init(&self, line: &str) -> Result<bool> {
+        let source = read_optional(&self.init_file())?.unwrap_or_default();
+        Ok(init_body(&source).is_some_and(|body| source[body].contains(line)))
+    }
+
+    /// Adds the dependency with `cargo add`. One the project already has is left as is.
     pub fn add_crate(&self, name: &str, dependency: &Dependency) -> Result<()> {
         let manifest: toml::Table = fs::read_to_string(self.root.join("Cargo.toml"))?.parse()?;
         let present = manifest
@@ -220,29 +293,72 @@ impl Project {
         }
         let mut command = self.cargo("add");
         command.args(dependency.arguments(name)).arg("--quiet");
-        if !command
-            .status()
-            .context("no se pudo ejecutar cargo")?
-            .success()
-        {
-            bail!("`cargo add {name}` falló");
+        let output = command.output().context("could not run cargo")?;
+        if !output.status.success() {
+            let errors = String::from_utf8_lossy(&output.stderr);
+            bail!("`cargo add {name}` failed\n{}", errors.trim_end());
         }
-        println!("Cargo.toml: se agregó {name} {}", dependency.version);
+        self.record(&self.root.join("Cargo.toml"), false);
         Ok(())
     }
 
-    pub fn check(&self) -> Result<()> {
-        println!("Corriendo cargo check…");
-        let status = self
-            .cargo("check")
-            .arg("--quiet")
-            .status()
-            .context("no se pudo ejecutar cargo")?;
-        if !status.success() {
-            bail!("el proyecto no compila");
+    pub fn is_configured(&self) -> bool {
+        self.root.join(CONFIG).exists()
+    }
+
+    /// Replaces the `src/main.rs` of a new project with one that opens a window, keeping the
+    /// modules already declared. Returns whether it was still the one `cargo new` writes.
+    pub fn write_starter(&self) -> Result<bool> {
+        let path = self.root.join("src/main.rs");
+        let source = read_optional(&path)?.unwrap_or_default();
+        let Some(modules) = source.strip_suffix(NEW_MAIN) else {
+            return Ok(false);
+        };
+        let declared = |line: &str| line.is_empty() || module_name(line).is_some();
+        if modules.is_empty() || !modules.lines().all(declared) {
+            return Ok(false);
         }
-        println!("Listo.");
-        Ok(())
+        self.edit(&path, &format!("{modules}{STARTER}"))?;
+        Ok(true)
+    }
+
+    /// Whether there is a file to declare the modules in.
+    pub fn has_root(&self) -> bool {
+        ["lib.rs", "main.rs"]
+            .iter()
+            .any(|file| self.source().join(file).exists())
+    }
+
+    /// Whether the crate root calls `registry::init`.
+    pub fn calls_init(&self) -> Result<bool> {
+        for file in ["lib.rs", "main.rs"] {
+            if self
+                .read(file)?
+                .is_some_and(|source| source.contains("registry::init("))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Runs `cargo check` and returns its warnings.
+    pub fn check(&self) -> Result<String> {
+        let color = if console::colors_enabled_stderr() {
+            "always"
+        } else {
+            "never"
+        };
+        let output = self
+            .cargo("check")
+            .args(["--quiet", "--color", color])
+            .output()
+            .context("could not run cargo")?;
+        let messages = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            bail!("the project does not compile\n\n{}", messages.trim_end());
+        }
+        Ok(messages)
     }
 
     fn cargo(&self, subcommand: &str) -> Command {
@@ -253,8 +369,8 @@ impl Project {
     }
 }
 
-/// El módulo que hay que declarar para un archivo. Los de un módulo que el ítem trae entero, con su
-/// `a/mod.rs` o su `a.rs`, ya están declarados ahí.
+/// The module to declare for a file. The files of a module that the item brings whole, with its
+/// `a/mod.rs` or its `a.rs`, are already declared there.
 fn module_path<'a>(file: &'a str, files: &[String]) -> &'a str {
     file.match_indices('/')
         .map(|(end, _)| &file[..end])
@@ -267,15 +383,14 @@ fn module_path<'a>(file: &'a str, files: &[String]) -> &'a str {
 }
 
 fn parse_catalogs(config: &str) -> Result<Vec<(String, Location)>> {
-    let config: Config =
-        toml::from_str(config).with_context(|| format!("{CONFIG} no es válido"))?;
+    let config: Config = toml::from_str(config).with_context(|| format!("invalid {CONFIG}"))?;
     config
         .catalogs
         .into_iter()
         .map(|(name, location)| match location.try_into() {
             Ok(location) => Ok((name, location)),
             Err(_) => bail!(
-                "{CONFIG}: `{name}` no es un texto ni {{ url = \"…\", token = \"VARIABLE\" }}"
+                "{CONFIG}: `{name}` is neither a string nor {{ url = \"...\", token = \"VARIABLE\" }}"
             ),
         })
         .collect()
@@ -285,7 +400,7 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(normalize(text))),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("no se pudo leer {}", path.display())),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
     }
 }
 
@@ -293,18 +408,46 @@ fn write(path: &Path, text: &str) -> Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    fs::write(path, text).with_context(|| format!("no se pudo escribir {}", path.display()))
+    fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
 }
 
-/// Agrega el módulo después de los que ya están.
-fn add_module(source: &str, module: &str) -> String {
+/// The file of the module in `folder`: `a.rs` if the project has it, otherwise `a/mod.rs`.
+fn module_file(folder: &Path) -> PathBuf {
+    let beside = folder.with_extension("rs");
+    if beside.exists() {
+        beside
+    } else {
+        folder.join("mod.rs")
+    }
+}
+
+/// The name in a line such as `mod a;` or `pub mod a;`.
+fn module_name(line: &str) -> Option<&str> {
+    let line = line.trim_end().strip_suffix(';')?;
+    let (visibility, name) = line.split_once("mod ")?;
+    let visible = visibility.is_empty() || visibility.starts_with("pub");
+    (visible && !name.contains(char::is_whitespace)).then_some(name)
+}
+
+/// Adds the module in alphabetical order, as `rustfmt` does, or after the last one.
+fn add_module(source: &str, visibility: &str, module: &str) -> String {
     let mut end = None;
     let mut offset = 0;
+    // Where the attributes and docs of the next line start.
+    let mut start = 0;
     for line in source.split_inclusive('\n') {
         offset += line.len();
-        if line.starts_with("pub mod ") && line.trim_end().ends_with(';') {
+        if line.starts_with("#[") || line.starts_with("///") {
+            continue;
+        }
+        if let Some(name) = module_name(line) {
+            if name > module {
+                end = Some(start);
+                break;
+            }
             end = Some(offset);
         }
+        start = offset;
     }
     let (before, after) = source.split_at(end.unwrap_or(source.len()));
     let separator = if before.is_empty() || before.ends_with('\n') {
@@ -312,10 +455,10 @@ fn add_module(source: &str, module: &str) -> String {
     } else {
         "\n"
     };
-    format!("{before}{separator}pub mod {module};\n{after}")
+    format!("{before}{separator}{visibility}mod {module};\n{after}")
 }
 
-/// Lo que hay entre las llaves de `pub fn init`, que cierra en la primera columna.
+/// What is between the braces of `pub fn init`, which closes at the first column.
 fn init_body(source: &str) -> Option<Range<usize>> {
     let mut start = None;
     let mut offset = 0;
@@ -344,7 +487,7 @@ fn declares(source: &str, module: &str) -> bool {
     })
 }
 
-/// Inserta la declaración antes del primer ítem, después de atributos y documentación del crate.
+/// Inserts the declaration before the first item, after crate attributes and docs.
 fn insert_module(source: &str, declaration: &str) -> String {
     const ITEMS: [&str; 14] = [
         "#[", "///", "use ", "mod ", "pub ", "pub(", "fn ", "struct ", "enum ", "const ",
@@ -380,26 +523,39 @@ mod tests {
     }
 
     #[test]
-    fn keeps_edited_files_unless_told_to_overwrite() {
+    fn updates_what_the_project_did_not_change() {
+        let (dir, project) = project();
+        let mut lock = Lock::default();
+        let mut write = |latest: &str, overwrite: bool| {
+            project
+                .write("base/a.rs", latest, &mut lock, overwrite)
+                .unwrap()
+        };
+        let read = || project.read("base/a.rs").unwrap().unwrap();
+        assert_eq!(write("1\n", false), Written::Created);
+        assert_eq!(write("1\n", false), Written::Same);
+        assert_eq!(write("2\n", false), Written::Updated);
+        assert_eq!(read(), "2\n");
+
+        fs::write(dir.path().join("src/base/a.rs"), "mine\n").unwrap();
+        assert_eq!(write("2\n", false), Written::Kept(Change::Project));
+        assert_eq!(write("3\n", false), Written::Kept(Change::Both));
+        assert_eq!(read(), "mine\n");
+        assert_eq!(write("3\n", true), Written::Replaced);
+        assert_eq!(read(), "3\n");
+        assert_eq!(write("4\n", false), Written::Updated);
+    }
+
+    #[test]
+    fn keeps_a_file_it_did_not_install() {
         let (_dir, project) = project();
+        write(&project.source().join("a.rs"), "mine\n").unwrap();
+        let mut lock = Lock::default();
         assert_eq!(
-            project.write("base/a.rs", "1\n", false).unwrap(),
-            Written::Created
+            project.write("a.rs", "1\n", &mut lock, false).unwrap(),
+            Written::Kept(Change::Unknown)
         );
-        assert_eq!(
-            project.write("base/a.rs", "1\n", false).unwrap(),
-            Written::Same
-        );
-        assert_eq!(
-            project.write("base/a.rs", "2\n", false).unwrap(),
-            Written::Kept
-        );
-        assert_eq!(project.read("base/a.rs").unwrap().unwrap(), "1\n");
-        assert_eq!(
-            project.write("base/a.rs", "2\n", true).unwrap(),
-            Written::Replaced
-        );
-        assert_eq!(project.read("base/a.rs").unwrap().unwrap(), "2\n");
+        assert_eq!(lock, Lock::default());
     }
 
     #[test]
@@ -430,15 +586,18 @@ mod tests {
     fn adds_catalogs_without_touching_the_rest() {
         let (dir, project) = project();
         let path = dir.path().join(CONFIG);
-        let new = [("a/ui".to_owned(), Location::Address("github:a/ui".into()))];
+        let new = [
+            ("a/ui".to_owned(), Location::Address("github:a/ui".into())),
+            ("b-c".to_owned(), Location::Address("../b".into())),
+        ];
         project.add_catalogs(&new).unwrap();
         assert_eq!(project.catalogs().unwrap(), new);
 
-        fs::write(&path, "# Nota\n[catalogs]\nz = \"../z\" # local").unwrap();
+        fs::write(&path, "# Note\n[catalogs]\nz = \"../z\" # local").unwrap();
         project.add_catalogs(&new).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "# Nota\n[catalogs]\nz = \"../z\" # local\n\"a/ui\" = \"github:a/ui\"\n"
+            "# Note\n[catalogs]\nz = \"../z\" # local\n\"a/ui\" = \"github:a/ui\"\nb-c = \"../b\"\n"
         );
 
         let inline = "catalogs = { z = \"../z\" }\n";
@@ -461,17 +620,62 @@ mod tests {
     #[test]
     fn declares_each_module_once() {
         let (_dir, project) = project();
-        for file in ["base/a.rs", "base/b.rs", "a.rs", "a.rs"] {
+        for file in [
+            "styles/a.rs",
+            "base/b.rs",
+            "base/a.rs",
+            "base/c/d.rs",
+            "base/a.rs",
+        ] {
             project.declare_modules(&[file.into()]).unwrap();
         }
         assert_eq!(
-            project.read("mod.rs").unwrap().unwrap(),
-            "#![allow(dead_code, unused_imports)]\npub mod base;\npub mod a;\n"
+            project.read("main.rs").unwrap().unwrap(),
+            "mod base;\nmod styles;\n\nfn main() {}\n"
         );
         assert_eq!(
             project.read("base/mod.rs").unwrap().unwrap(),
-            "pub mod a;\npub mod b;\n"
+            "#![allow(dead_code, unused_imports, unused_macros)]\n\
+             pub mod a;\npub mod b;\npub mod c;\n"
         );
+        assert_eq!(
+            project.read("base/c/mod.rs").unwrap().unwrap(),
+            "pub mod d;\n"
+        );
+    }
+
+    #[test]
+    fn uses_the_modules_the_project_already_has() {
+        let (dir, project) = project();
+        let source = dir.path().join("src");
+        fs::write(source.join("lib.rs"), "mod store;\npub mod components;\n").unwrap();
+        fs::write(source.join("components.rs"), "mod mine;\n").unwrap();
+        project
+            .declare_modules(&["components/a.rs".into(), "hooks/b.rs".into()])
+            .unwrap();
+        assert_eq!(
+            project.read("components.rs").unwrap().unwrap(),
+            "pub mod a;\nmod mine;\n"
+        );
+        assert_eq!(project.read("components/mod.rs").unwrap(), None);
+        assert_eq!(
+            project.read("lib.rs").unwrap().unwrap(),
+            "pub mod hooks;\nmod store;\npub mod components;\n"
+        );
+        assert_eq!(project.read("main.rs").unwrap().unwrap(), "fn main() {}\n");
+    }
+
+    #[test]
+    fn adds_modules_in_order_without_splitting_attributes() {
+        let source = "#![allow(dead_code)]\npub mod b;\n#[cfg(test)]\npub mod d;\n\nfn a() {}\n";
+        for (module, expected) in [
+            ("a", "#![allow(dead_code)]\npub mod a;\npub mod b;\n"),
+            ("c", "pub mod b;\npub mod c;\n#[cfg(test)]\npub mod d;\n"),
+            ("e", "pub mod d;\npub mod e;\n\nfn a() {}\n"),
+        ] {
+            let added = add_module(source, "pub ", module);
+            assert!(added.contains(expected), "{added}");
+        }
     }
 
     #[test]
@@ -487,15 +691,18 @@ mod tests {
         ]
         .map(String::from);
         for file in &files {
-            project.write(file, "// catálogo\n", false).unwrap();
+            project
+                .write(file, "// catalog\n", &mut Lock::default(), false)
+                .unwrap();
         }
         project.declare_modules(&files).unwrap();
         assert_eq!(
             project.read("base/mod.rs").unwrap().unwrap(),
-            "pub mod dock;\npub mod motion;\npub mod a;\n"
+            "#![allow(dead_code, unused_imports, unused_macros)]\n\
+             pub mod a;\npub mod dock;\npub mod motion;\n"
         );
         for file in ["base/dock/mod.rs", "base/motion.rs"] {
-            assert_eq!(project.read(file).unwrap().unwrap(), "// catálogo\n");
+            assert_eq!(project.read(file).unwrap().unwrap(), "// catalog\n");
         }
         assert_eq!(project.read("base/motion/mod.rs").unwrap(), None);
     }
@@ -521,49 +728,54 @@ mod tests {
     #[test]
     fn builds_init_and_keeps_edits() {
         let (dir, project) = project();
-        project.declare_modules(&["a.rs".into()]).unwrap();
         assert!(!project.add_inits(&[]).unwrap());
-        assert!(project.add_inits(&["a::init(cx);"]).unwrap());
-        let path = dir.path().join("src/ui/mod.rs");
+        assert!(project.add_inits(&["crate::a::init(cx);"]).unwrap());
+        assert!(
+            project
+                .read("main.rs")
+                .unwrap()
+                .unwrap()
+                .contains("mod registry;")
+        );
+        let path = dir.path().join("src/registry.rs");
         let edited = fs::read_to_string(&path).unwrap().replace(
-            "    a::init(cx);",
-            "    // a::init(cx);\n    if true {\n    }",
+            "    crate::a::init(cx);",
+            "    // crate::a::init(cx);\n    if true {\n    }",
         );
         fs::write(&path, edited).unwrap();
 
-        project.declare_modules(&["b.rs".into()]).unwrap();
-        assert!(!project.add_inits(&["b::init(cx);"]).unwrap());
+        assert!(!project.add_inits(&["crate::b::init(cx);"]).unwrap());
         assert_eq!(
-            project.read("mod.rs").unwrap().unwrap(),
-            "#![allow(dead_code, unused_imports)]\npub mod a;\npub mod b;\n\n\
-             /// Inicializa los componentes. Se llama antes de abrir ventanas.\n\
-             pub fn init(cx: &mut gpui::App) {\n    // a::init(cx);\n    if true {\n    }\n    \
-             b::init(cx);\n}\n"
+            project.read("registry.rs").unwrap().unwrap(),
+            "/// Initializes the installed items. Call it before opening windows.\n\
+             pub fn init(cx: &mut gpui::App) {\n    // crate::a::init(cx);\n    if true {\n    }\n    \
+             crate::b::init(cx);\n}\n"
         );
-        assert!(project.has_init("a::init(cx);").unwrap());
-        assert!(!project.has_init("c::init(cx);").unwrap());
+        assert!(project.has_init("crate::a::init(cx);").unwrap());
+        assert!(!project.has_init("crate::c::init(cx);").unwrap());
     }
 
     #[test]
     fn does_not_guess_an_unusual_init() {
         let (_dir, project) = project();
-        write(&project.ui().join("mod.rs"), "pub(crate) fn init() {}\n").unwrap();
+        write(&project.init_file(), "pub(crate) fn init() {}\n").unwrap();
         assert!(project.add_inits(&["a::init(cx);"]).is_err());
     }
 
     #[test]
     fn treats_crlf_as_unchanged() {
         let (dir, project) = project();
-        project.write("a.rs", "1\n2\n", false).unwrap();
-        fs::write(dir.path().join("src/ui/a.rs"), "1\r\n2\r\n").unwrap();
+        let mut lock = Lock::default();
+        project.write("a.rs", "1\n2\n", &mut lock, false).unwrap();
+        fs::write(dir.path().join("src/a.rs"), "1\r\n2\r\n").unwrap();
         assert_eq!(
-            project.write("a.rs", "1\n2\n", false).unwrap(),
+            project.write("a.rs", "1\n2\n", &mut lock, false).unwrap(),
             Written::Same
         );
     }
 
     #[test]
-    fn links_ui_once_after_crate_attributes() {
+    fn declares_after_crate_attributes() {
         let (dir, project) = project();
         let main = dir.path().join("src/main.rs");
         fs::write(
@@ -571,11 +783,28 @@ mod tests {
             "//! Doc\n#![allow(\n    unused\n)]\n\nuse std::fmt;\n",
         )
         .unwrap();
-        project.link_ui().unwrap();
-        project.link_ui().unwrap();
+        project.declare_in_root("a").unwrap();
+        project.declare_in_root("a").unwrap();
         assert_eq!(
             fs::read_to_string(main).unwrap(),
-            "//! Doc\n#![allow(\n    unused\n)]\n\nmod ui;\n\nuse std::fmt;\n"
+            "//! Doc\n#![allow(\n    unused\n)]\n\nmod a;\n\nuse std::fmt;\n"
+        );
+    }
+
+    #[test]
+    fn the_starter_only_replaces_a_new_main() {
+        let (dir, project) = project();
+        let main = dir.path().join("src/main.rs");
+        assert!(!project.write_starter().unwrap());
+        assert_eq!(fs::read_to_string(&main).unwrap(), "fn main() {}\n");
+        fs::write(&main, NEW_MAIN.replace('\n', "\r\n")).unwrap();
+        assert!(!project.write_starter().unwrap());
+        project.declare_in_root("styles").unwrap();
+        project.declare_in_root("components").unwrap();
+        assert!(project.write_starter().unwrap());
+        assert_eq!(
+            fs::read_to_string(&main).unwrap(),
+            format!("mod components;\nmod styles;\n\n{STARTER}")
         );
     }
 

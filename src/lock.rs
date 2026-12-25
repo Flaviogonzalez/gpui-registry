@@ -4,33 +4,32 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// De qué catálogo salió cada ítem.
+/// The catalog each item came from.
 pub type Origins = BTreeMap<String, String>;
 
-/// Lo instalado en el proyecto.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lock {
     pub items: Origins,
-    /// El SHA-256 de cada archivo, como vino del catálogo.
+    /// The SHA-256 of each file, as it came from the catalog.
     #[serde(default)]
     files: BTreeMap<String, String>,
 }
 
-/// Por qué un archivo es distinto al del catálogo.
+/// Why a file differs from the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Change {
     Catalog,
     Project,
     Both,
-    /// No se sabe con qué versión se instaló.
+    /// The installed version was not recorded.
     Unknown,
 }
 
 impl Lock {
     pub fn parse(text: &str) -> Result<Self> {
         let table: toml::Table = text.parse()?;
-        // Los primeros archivos eran solo la tabla de ítems.
+        // The first lock files were just the table of items.
         if table.values().all(toml::Value::is_str) {
             return Ok(Self {
                 items: table.try_into()?,
@@ -40,12 +39,11 @@ impl Lock {
         Ok(table.try_into()?)
     }
 
-    /// Anota que el proyecto tiene esta versión del archivo.
     pub fn record(&mut self, file: &str, source: &str) {
         self.files.insert(file.to_owned(), hash(source));
     }
 
-    /// Quién cambió el archivo desde que se instaló, si es distinto al del catálogo.
+    /// Who changed the file since it was installed, if it differs from the catalog.
     pub fn change(&self, file: &str, local: &str, latest: &str) -> Option<Change> {
         if local == latest {
             return None;
@@ -92,7 +90,7 @@ mod tests {
         lock.record("ui/button.rs", "1");
         let text = toml::to_string(&lock).unwrap();
         assert_eq!(Lock::parse(&text).unwrap(), lock);
-        assert!(Lock::parse("otra = 1").is_err());
+        assert!(Lock::parse("other = 1").is_err());
     }
 
     #[test]
