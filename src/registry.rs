@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail};
 
@@ -9,16 +9,14 @@ use crate::{
     source::{Location, Source},
 };
 
-/// Los catálogos del proyecto, por prioridad.
+/// The catalogs of the project, by priority.
 pub struct Registry {
     catalogs: Vec<(String, Catalog)>,
-    /// El nombre y el origen de cada uno.
     sources: Vec<(String, Location)>,
-    /// Cuántos de esos estaban declarados en el proyecto.
+    /// How many of those were declared in the project.
     known: usize,
 }
 
-/// Un ítem y el catálogo del que sale.
 #[derive(Clone, Copy)]
 pub struct Found<'a> {
     pub id: &'a str,
@@ -27,14 +25,14 @@ pub struct Found<'a> {
     pub source: &'a Catalog,
 }
 
-/// Un ítem como se escribe en la terminal.
+/// An item as written in the terminal.
 #[derive(Debug, PartialEq)]
 enum Reference<'a> {
-    /// `button` o `components/button`.
+    /// `button` or `components/button`.
     Any(&'a str),
-    /// `@acme/button`: de un catálogo declarado.
+    /// `@acme/button`: from a declared catalog.
     Named(&'a str, &'a str),
-    /// `dueño/repo/button`: de un repo de GitHub, declarado o no.
+    /// `owner/repo/button`: from a GitHub repository, declared or not.
     GitHub(&'a str, &'a str),
 }
 
@@ -45,10 +43,10 @@ impl<'a> Reference<'a> {
                 Some((catalog, item)) if !catalog.is_empty() && !item.is_empty() => {
                     Ok(Self::Named(catalog, item))
                 }
-                _ => bail!("`{text}` no es válido; formato: `@catalogo/item`"),
+                _ => bail!("invalid item `{text}`; expected `@catalog/item`"),
             };
         }
-        // Los nombres dentro de un catálogo tienen a lo sumo una barra.
+        // Names within a catalog have at most one slash.
         let Some((end, _)) = text.match_indices('/').nth(1) else {
             return Ok(Self::Any(text));
         };
@@ -60,13 +58,13 @@ impl<'a> Reference<'a> {
                     .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
         };
         if item.is_empty() || !repository.split('/').all(valid) {
-            bail!("`{text}` no es válido; formato: `dueño/repo/item`");
+            bail!("invalid item `{text}`; expected `owner/repo/item`");
         }
         Ok(Self::GitHub(repository, item))
     }
 }
 
-/// El nombre con el que está declarado un repo de GitHub.
+/// The name a GitHub repository is declared under.
 fn declared<'a>(sources: &'a [(String, Location)], repository: &str) -> Option<&'a str> {
     sources
         .iter()
@@ -83,7 +81,7 @@ fn declared<'a>(sources: &'a [(String, Location)], repository: &str) -> Option<&
 }
 
 impl Registry {
-    /// Abre los catálogos del proyecto y los repos de GitHub que se nombren en `names`.
+    /// Opens the catalogs of the project and the GitHub repositories named in `names`.
     pub fn load(project: &Project, names: &[String]) -> Result<Self> {
         let mut sources = project.catalogs()?;
         let known = sources.len();
@@ -96,13 +94,22 @@ impl Registry {
             }
         }
         if sources.is_empty() {
-            bail!("no hay catálogos en gpui-registry.toml");
+            bail!("no catalogs in gpui-registry.toml; `gpui-registry init` declares one");
         }
+        Self::open(project, sources, known)
+    }
+
+    /// Opens a catalog the project does not declare yet.
+    pub fn single(project: &Project, name: &str, location: Location) -> Result<Self> {
+        Self::open(project, vec![(name.to_owned(), location)], 0)
+    }
+
+    fn open(project: &Project, sources: Vec<(String, Location)>, known: usize) -> Result<Self> {
         let mut catalogs = Vec::new();
         for (name, source) in &sources {
             let catalog = Source::open(source, project.root())
                 .and_then(Catalog::load)
-                .with_context(|| format!("catálogo `{name}`"))?;
+                .with_context(|| format!("catalog `{name}`"))?;
             catalogs.push((name.clone(), catalog));
         }
         Ok(Self {
@@ -112,7 +119,6 @@ impl Registry {
         })
     }
 
-    /// Los catálogos que se nombraron sin estar declarados, y de dónde salen.
     pub fn undeclared(&self) -> &[(String, Location)] {
         &self.sources[self.known..]
     }
@@ -123,9 +129,9 @@ impl Registry {
             .map(|(name, catalog)| (name.as_str(), catalog))
     }
 
-    /// Los ítems pedidos y los que necesitan, cada uno después de sus requisitos.
-    /// El catálogo de cada uno es el que se haya pedido, si no el ya instalado, si no el primero
-    /// que lo tenga.
+    /// The requested items and the ones they need, each one after its requirements.
+    /// Each one comes from the requested catalog, else the one it was installed from, else the
+    /// first one that has it.
     pub fn resolve(&self, names: &[String], installed: &Origins) -> Result<Vec<Found<'_>>> {
         let mut origins = installed.clone();
         let mut chosen = Origins::new();
@@ -144,7 +150,7 @@ impl Registry {
                 if let Some(other) = chosen.insert(id.to_owned(), catalog.to_owned())
                     && other != catalog
                 {
-                    bail!("`{id}` se pidió de `{other}` y de `{catalog}`");
+                    bail!("`{id}` was requested from both `{other}` and `{catalog}`");
                 }
                 origins.insert(id.to_owned(), catalog.to_owned());
             }
@@ -159,10 +165,7 @@ impl Registry {
         for found in &resolved {
             for file in &found.item.files {
                 if let Some(other) = owners.insert(file, found.id) {
-                    bail!(
-                        "`{other}` y `{}` escriben el mismo archivo: {file}",
-                        found.id
-                    );
+                    bail!("`{other}` and `{}` write the same file: {file}", found.id);
                 }
             }
         }
@@ -185,13 +188,17 @@ impl Registry {
             })
     }
 
-    /// Completa el tipo de un nombre corto: `button` es `components/button`. Si un catálogo tiene
-    /// varios tipos con ese nombre, prefiere el que ya incluye a los demás.
+    /// Completes the kind of a short name. If a catalog has several kinds with that name, it is
+    /// the one in `components`, or else the one that requires the others.
     fn id(&self, only: Option<&str>, name: &str, installed: &Origins) -> Result<&str> {
         if let Some(only) = only
             && !self.catalogs().any(|(catalog, _)| catalog == only)
         {
-            bail!("no hay un catálogo `{only}` en gpui-registry.toml");
+            let names: Vec<_> = self.catalogs().map(|(name, _)| name).collect();
+            bail!(
+                "no catalog `{only}` in gpui-registry.toml; it has {}",
+                names.join(", ")
+            );
         }
         for (_, catalog) in self
             .catalogs()
@@ -208,6 +215,10 @@ impl Registry {
             if let [id] = matches[..] {
                 return Ok(id);
             }
+            let component = format!("components/{name}");
+            if let Some(id) = matches.iter().find(|id| **id == component) {
+                return Ok(id);
+            }
             for id in &matches {
                 let mut resolved = Vec::new();
                 self.visit(id, installed, &mut Vec::new(), &mut resolved)?;
@@ -219,10 +230,34 @@ impl Registry {
                 }
             }
             if !matches.is_empty() {
-                bail!("`{name}` es ambiguo; opciones: {}", matches.join(", "));
+                bail!("`{name}` is ambiguous: {}", matches.join(", "));
             }
         }
-        bail!("no existe `{name}`")
+        let similar = self.similar(only, name);
+        if similar.is_empty() {
+            bail!("no item `{name}`; `gpui-registry list` shows the available ones");
+        }
+        bail!("no item `{name}`; similar: {}", similar.join(", "))
+    }
+
+    /// The items with a name close to `name`, written with their kind if it has one.
+    fn similar(&self, only: Option<&str>, name: &str) -> Vec<&str> {
+        let short = |id: &'_ str| id.rfind('/').map_or(0, |slash| slash + 1);
+        let ids: BTreeSet<&str> = self
+            .catalogs()
+            .filter(|(catalog, _)| only.is_none_or(|only| only == *catalog))
+            .flat_map(|(_, catalog)| catalog.items().map(|(id, _)| id))
+            .collect();
+        let names: BTreeSet<&str> = ids.iter().map(|id| &id[short(id)..]).collect();
+        let names: Vec<&str> = names.into_iter().collect();
+        let close = similar::get_close_matches(&name[short(name)..], &names, 3, 0.7);
+        if name.contains('/') {
+            ids.into_iter()
+                .filter(|id| close.contains(&&id[short(id)..]))
+                .collect()
+        } else {
+            close
+        }
     }
 
     fn visit<'a>(
@@ -236,12 +271,12 @@ impl Registry {
             return Ok(());
         }
         if path.iter().any(|parent| parent == id) {
-            bail!("dependencia circular: {} -> {id}", path.join(" -> "));
+            bail!("circular requirement: {} -> {id}", path.join(" -> "));
         }
         let Some(found) = self.find(id, origins) else {
             match path.last() {
-                Some(parent) => bail!("`{parent}` necesita `{id}`, que no está en ningún catálogo"),
-                None => bail!("`{id}` no está en ningún catálogo"),
+                Some(parent) => bail!("`{parent}` requires `{id}`, which is not in any catalog"),
+                None => bail!("`{id}` is not in any catalog"),
             }
         };
         path.push(id.to_owned());
@@ -258,7 +293,7 @@ impl Registry {
 mod tests {
     use super::*;
 
-    /// Un nombre y sus ítems: `(id, requisitos)`.
+    /// A name and its items: `(id, requirements)`.
     type Fixture<'a> = (&'a str, &'a [(&'a str, &'a [&'a str])]);
 
     fn registry(catalogs: &[Fixture]) -> Registry {
@@ -310,57 +345,63 @@ mod tests {
     const BASE: Fixture = (
         "base",
         &[
-            ("ui/button", &["lib/button", "lib/tokens"]),
-            ("lib/button", &[]),
-            ("lib/tokens", &[]),
+            ("ui/button", &["base/button", "base/tokens"]),
+            ("base/button", &[]),
+            ("base/tokens", &[]),
         ],
     );
 
     #[test]
     fn resolves_requirements_first_and_once() {
         let registry = registry(&[BASE]);
-        let expected = "base:lib/button base:lib/tokens base:ui/button";
+        let expected = "base:base/button base:base/tokens base:ui/button";
         assert_eq!(
             resolve(&registry, &["button", "tokens"], &[]).unwrap(),
             expected
         );
         assert_eq!(
-            resolve(&registry, &["lib/button"], &[]).unwrap(),
-            "base:lib/button"
+            resolve(&registry, &["base/button"], &[]).unwrap(),
+            "base:base/button"
         );
-        assert!(resolve(&registry, &["nada"], &[]).is_err());
-        assert!(resolve(&registry, &["@nada/button"], &[]).is_err());
+        assert!(resolve(&registry, &["missing"], &[]).is_err());
+        assert!(resolve(&registry, &["@missing/button"], &[]).is_err());
+    }
+
+    #[test]
+    fn a_short_name_prefers_components() {
+        let registry = registry(&[("a", &[("base/b", &[]), ("components/b", &[])])]);
+        assert_eq!(resolve(&registry, &["b"], &[]).unwrap(), "a:components/b");
     }
 
     #[test]
     fn a_catalog_can_require_items_from_another() {
-        let registry = registry(&[BASE, ("acme", &[("themes/acme", &["lib/tokens"])])]);
+        let registry = registry(&[BASE, ("acme", &[("themes/acme", &["base/tokens"])])]);
         assert_eq!(
             resolve(&registry, &["acme"], &[]).unwrap(),
-            "base:lib/tokens acme:themes/acme"
+            "base:base/tokens acme:themes/acme"
         );
     }
 
     #[test]
     fn picks_the_requested_then_the_installed_then_the_first_catalog() {
-        let registry = registry(&[BASE, ("acme", &[("lib/tokens", &[])])]);
+        let registry = registry(&[BASE, ("acme", &[("base/tokens", &[])])]);
         let tokens = |names: &[&str], installed: &[(&str, &str)]| {
             resolve(&registry, names, installed).unwrap()
         };
-        assert_eq!(tokens(&["tokens"], &[]), "base:lib/tokens");
-        assert_eq!(tokens(&["@acme/tokens"], &[]), "acme:lib/tokens");
+        assert_eq!(tokens(&["tokens"], &[]), "base:base/tokens");
+        assert_eq!(tokens(&["@acme/tokens"], &[]), "acme:base/tokens");
         assert_eq!(
-            tokens(&["tokens"], &[("lib/tokens", "acme")]),
-            "acme:lib/tokens"
+            tokens(&["tokens"], &[("base/tokens", "acme")]),
+            "acme:base/tokens"
         );
         assert_eq!(
-            tokens(&["@base/tokens"], &[("lib/tokens", "acme")]),
-            "base:lib/tokens"
+            tokens(&["@base/tokens"], &[("base/tokens", "acme")]),
+            "base:base/tokens"
         );
-        // Lo pedido vale también para lo que lo necesita, en cualquier orden.
+        // The requested catalog also applies to items that require it, in any order.
         assert_eq!(
             tokens(&["button", "@acme/tokens"], &[]),
-            "base:lib/button acme:lib/tokens base:ui/button"
+            "base:base/button acme:base/tokens base:ui/button"
         );
         assert!(resolve(&registry, &["@base/tokens", "@acme/tokens"], &[]).is_err());
     }
@@ -393,12 +434,12 @@ mod tests {
 
     #[test]
     fn a_github_repository_uses_its_declared_name() {
-        let registry = registry(&[BASE, ("acme", &[("lib/tokens", &[])])]);
+        let registry = registry(&[BASE, ("acme", &[("base/tokens", &[])])]);
         assert_eq!(
             resolve(&registry, &["Acme/ui/tokens"], &[]).unwrap(),
-            "acme:lib/tokens"
+            "acme:base/tokens"
         );
-        assert!(resolve(&registry, &["acme/otro/tokens"], &[]).is_err());
+        assert!(resolve(&registry, &["acme/other/tokens"], &[]).is_err());
     }
 
     #[test]
@@ -416,5 +457,24 @@ mod tests {
         for name in ["c", "d", "f"] {
             assert!(resolve(&registry, &[name], &[]).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn suggests_similar_names() {
+        let registry = registry(&[(
+            "base",
+            &[
+                ("components/button", &[]),
+                ("headless/button", &[]),
+                ("components/dialog", &[]),
+            ],
+        )]);
+        assert_eq!(registry.similar(None, "buton"), ["button"]);
+        assert_eq!(
+            registry.similar(None, "components/buton"),
+            ["components/button", "headless/button"]
+        );
+        assert!(registry.similar(None, "table").is_empty());
+        assert!(registry.similar(Some("other"), "buton").is_empty());
     }
 }

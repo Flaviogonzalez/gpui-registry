@@ -2,12 +2,19 @@
 name = "gpui-registry"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
-description = "Copia código de catálogos de GPUI al proyecto."
+rust-version = "1.88"
+license = "MIT"
+description = "Copies GPUI components from catalogs into your project, in the style of shadcn/ui."
+repository = "https://github.com/Flaviogonzalez/gpui-registry"
+keywords = ["gpui", "shadcn", "components", "ui", "cli"]
+categories = ["command-line-utilities", "gui", "development-tools"]
+exclude = [".github", ".gitattributes"]
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+console = "0.16.8"
+indicatif = "0.18.6"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11.3"
 similar = "2"

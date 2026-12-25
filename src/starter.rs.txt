@@ -1,0 +1,41 @@
+use gpui::{Context, Window, WindowOptions, div, prelude::*};
+
+use crate::{components::button::Button, styles::root::Root};
+
+#[derive(Default)]
+struct App {
+    clicks: usize,
+}
+
+impl Render for App {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .child(format!("Clicks: {}", self.clicks))
+            .child(
+                Button::new("click")
+                    .child("Click")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clicks += 1;
+                        cx.notify();
+                    })),
+            )
+    }
+}
+
+fn main() {
+    gpui_platform::application().run(|cx| {
+        registry::init(cx);
+        cx.open_window(WindowOptions::default(), |window, cx| {
+            let view = cx.new(|_| App::default());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}

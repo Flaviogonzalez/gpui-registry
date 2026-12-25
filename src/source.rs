@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -10,37 +10,37 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use ureq::{Agent, config::RedirectAuthHeaders, http::Uri};
 
-/// De dónde sale un catálogo, como se escribe en `gpui-registry.toml`.
+/// Where a catalog comes from, as written in `gpui-registry.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Location {
-    /// `github:dueño/repo`, una dirección de git o una carpeta relativa al proyecto.
-    /// Las dos primeras admiten `#rama` o `#etiqueta` al final.
+    /// `github:owner/repo`, a git URL or a folder relative to the project.
+    /// The first two accept a trailing `#branch` or `#tag`.
     Address(String),
     Web(Web),
 }
 
-/// Una página que publica los archivos del catálogo.
+/// A website that serves the files of a catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Web {
     url: String,
-    /// El nombre de la variable de entorno que tiene el token.
+    /// The name of the environment variable that holds the token.
     #[serde(skip_serializing_if = "Option::is_none")]
     token: Option<String>,
 }
 
-/// Un catálogo abierto para leer.
+/// A catalog open for reading.
 pub enum Source {
     Folder {
         path: PathBuf,
-        /// Si se bajó con git, la carpeta se borra al terminar.
+        /// A folder cloned with git is deleted when done.
         _clone: Option<TempDir>,
     },
     Web {
         agent: Agent,
         url: String,
-        /// El nombre de la variable y su valor, si está definida.
+        /// The name of the variable and its value, if set.
         token: Option<(String, Option<String>)>,
     },
 }
@@ -62,7 +62,7 @@ impl Source {
     }
 }
 
-/// Git puede dejar CRLF en Windows; no cuenta como diferencia.
+/// Git may write CRLF on Windows; it does not count as a difference.
 pub fn normalize(text: String) -> String {
     text.replace("\r\n", "\n")
 }
@@ -87,7 +87,7 @@ fn open_address(source: &str, base: &Path) -> Result<Source> {
         None => {
             let path = base.join(source);
             if !path.is_dir() {
-                bail!("no existe la carpeta {}", path.display());
+                bail!("no such folder: {}", path.display());
             }
             Ok(Source::Folder { path, _clone: None })
         }
@@ -98,20 +98,22 @@ fn clone(url: &str, reference: Option<&str>) -> Result<Source> {
     let folder = tempfile::tempdir()?;
     let mut command = Command::new("git");
     command
-        // Sin acceso, falla en lugar de quedarse esperando una contraseña.
+        // Without access it fails instead of waiting for a password.
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["clone", "--quiet", "--depth", "1"]);
     if let Some(reference) = reference {
         command.arg(format!("--branch={reference}"));
     }
-    let status = command
+    let output = command
         .arg("--")
         .arg(url)
         .arg(folder.path())
-        .status()
-        .context("no se pudo ejecutar git")?;
-    if !status.success() {
-        bail!("no se pudo bajar {url}");
+        .stdin(Stdio::inherit())
+        .output()
+        .context("could not run git")?;
+    if !output.status.success() {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        bail!("could not clone {url}\n{}", errors.trim_end());
     }
     Ok(Source::Folder {
         path: folder.path().to_path_buf(),
@@ -121,24 +123,24 @@ fn clone(url: &str, reference: Option<&str>) -> Result<Source> {
 
 fn read_file(root: &Path, file: &str) -> Result<String> {
     let path = root.join(file);
-    let error = || format!("no se pudo leer {}", path.display());
-    // Un enlace no puede traer archivos de fuera del catálogo.
+    let error = || format!("could not read {}", path.display());
+    // A symlink cannot bring in files from outside the catalog.
     let real = path.canonicalize().with_context(error)?;
     if !real.starts_with(root.canonicalize()?) {
-        bail!("{file} apunta fuera del catálogo");
+        bail!("{file} points outside the catalog");
     }
     fs::read_to_string(real).with_context(error)
 }
 
 fn open_web(web: &Web) -> Result<Source> {
-    let uri: Uri = web.url.parse().context("la `url` no es válida")?;
-    // Sin https, cualquiera en la red podría leer el token o cambiar el código.
+    let uri: Uri = web.url.parse().context("invalid `url`")?;
+    // Without https, anyone on the network could read the token or change the code.
     let local = matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if uri.scheme_str() != Some("https") && !(local && uri.scheme_str() == Some("http")) {
-        bail!("la `url` no es https");
+        bail!("`url` is not https");
     }
     if web.url.contains(['?', '#', '@']) {
-        bail!("la `url` no admite usuario, parámetros ni `#`");
+        bail!("`url` cannot have a user, a query or a `#`");
     }
     let token = web.token.as_ref().map(|name| {
         let valid = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -146,8 +148,8 @@ fn open_web(web: &Web) -> Result<Source> {
             || name.starts_with(|c: char| c.is_ascii_digit())
             || !name.chars().all(valid)
         {
-            // No se muestra, porque puede ser el token escrito por error.
-            bail!("`token` no es un nombre de variable de entorno válido");
+            // Not shown, because it may be the token itself, written by mistake.
+            bail!("`token` is not a valid environment variable name");
         }
         let value = std::env::var(name).ok();
         let value = value.map(|value| value.trim().to_owned());
@@ -156,7 +158,7 @@ fn open_web(web: &Web) -> Result<Source> {
     let agent = Agent::config_builder()
         .https_only(!local)
         .http_status_as_error(false)
-        // Si la página redirige a otro sitio, ese sitio no recibe el token.
+        // If the website redirects to another host, that host does not get the token.
         .redirect_auth_headers(RedirectAuthHeaders::SameHost)
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
@@ -178,27 +180,27 @@ fn download(
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
     {
-        bail!("nombre de archivo no permitido: {file}");
+        bail!("file name not allowed: {file}");
     }
     let address = format!("{url}/{file}");
     let mut request = agent.get(&address);
     if let Some((_, Some(token))) = token {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
-    let error = || format!("no se pudo bajar {address}");
+    let error = || format!("could not download {address}");
     let mut response = request.call().with_context(error)?;
     match (response.status().as_u16(), token) {
         (200, _) => response.body_mut().read_to_string().with_context(error),
         (401 | 403, None) => {
-            bail!("{address} pide un token, y el catálogo no tiene `token`")
+            bail!("{address} requires a token, and the catalog has no `token`")
         }
         (401 | 403, Some((name, None))) => {
-            bail!("{address} pide un token, y {name} no está definida")
+            bail!("{address} requires a token, and {name} is not set")
         }
         (401 | 403, Some((name, _))) => {
-            bail!("el token de {name} no da acceso a {address}")
+            bail!("the token in {name} has no access to {address}")
         }
-        (status, _) => bail!("{address} respondió {status}"),
+        (status, _) => bail!("{address} responded {status}"),
     }
 }
 
@@ -244,7 +246,7 @@ mod tests {
         assert!(read(&format!("{url}#v3")).is_err());
     }
 
-    /// Un servidor que responde con `answer(ruta, autorización)`, y avisa cada pedido.
+    /// A server that responds with `answer(path, authorization)` and reports each request.
     fn serve(
         answer: impl Fn(&str, &str) -> String + Send + 'static,
     ) -> (u16, mpsc::Receiver<(String, String)>) {
@@ -292,34 +294,34 @@ mod tests {
     #[test]
     fn sends_the_token_and_explains_refusals() {
         let (port, _) = serve(|path, authorization| match (path, authorization) {
-            ("/r/libre.rs", _) => response("200 OK", "1\r\n2"),
-            ("/r/pago.rs", "Bearer bueno") => response("200 OK", "pago"),
-            ("/r/pago.rs", "") => response("401 Unauthorized", ""),
-            ("/r/pago.rs", _) => response("403 Forbidden", ""),
+            ("/r/free.rs", _) => response("200 OK", "1\r\n2"),
+            ("/r/paid.rs", "Bearer good") => response("200 OK", "paid"),
+            ("/r/paid.rs", "") => response("401 Unauthorized", ""),
+            ("/r/paid.rs", _) => response("403 Forbidden", ""),
             _ => response("404 Not Found", ""),
         });
         let url = format!("http://127.0.0.1:{port}/r/");
-        assert_eq!(web(&url, None).read("libre.rs").unwrap(), "1\n2");
-        assert_eq!(web(&url, Some("bueno")).read("pago.rs").unwrap(), "pago");
+        assert_eq!(web(&url, None).read("free.rs").unwrap(), "1\n2");
+        assert_eq!(web(&url, Some("good")).read("paid.rs").unwrap(), "paid");
         let error = |token, file: &str| web(&url, token).read(file).unwrap_err().to_string();
-        assert!(error(None, "pago.rs").contains("no tiene `token`"));
-        let refused = error(Some("secreto"), "pago.rs");
-        assert!(refused.contains("ACME_TOKEN") && !refused.contains("secreto"));
-        assert!(error(None, "nada.rs").contains("404"));
-        assert!(error(None, "a?b.rs").contains("no permitido"));
+        assert!(error(None, "paid.rs").contains("has no `token`"));
+        let refused = error(Some("secret"), "paid.rs");
+        assert!(refused.contains("ACME_TOKEN") && !refused.contains("secret"));
+        assert!(error(None, "missing.rs").contains("404"));
+        assert!(error(None, "a?b.rs").contains("not allowed"));
     }
 
     #[test]
     fn does_not_send_the_token_to_another_host() {
-        let (other, requests) = serve(|_, _| response("200 OK", "otro"));
+        let (other, requests) = serve(|_, _| response("200 OK", "other"));
         let (port, _) = serve(move |_, _| {
             format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://localhost:{other}/a.rs\r\n\
                  Content-Length: 0\r\nConnection: close\r\n\r\n"
             )
         });
-        let source = web(&format!("http://127.0.0.1:{port}"), Some("secreto"));
-        assert_eq!(source.read("a.rs").unwrap(), "otro");
+        let source = web(&format!("http://127.0.0.1:{port}"), Some("secret"));
+        assert_eq!(source.read("a.rs").unwrap(), "other");
         assert_eq!(requests.recv().unwrap(), ("/a.rs".into(), String::new()));
     }
 
@@ -342,7 +344,7 @@ mod tests {
         ] {
             assert!(open(url, None).is_err(), "{url}");
         }
-        let error = open("https://a.com", Some("sk-secreto")).err().unwrap();
-        assert!(!format!("{error:#}").contains("secreto"));
+        let error = open("https://a.com", Some("sk-secret")).err().unwrap();
+        assert!(!format!("{error:#}").contains("secret"));
     }
 }
