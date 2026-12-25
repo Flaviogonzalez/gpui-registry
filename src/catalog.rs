@@ -27,6 +27,31 @@ pub struct Dependency {
     pub version: String,
     #[serde(default)]
     pub features: Vec<String>,
+    #[serde(rename = "default-features", default = "enabled")]
+    pub default_features: bool,
+    /// El sistema que la usa, como en Cargo: `cfg(windows)`.
+    pub target: Option<String>,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl Dependency {
+    /// Los argumentos de `cargo add` para esta crate.
+    pub fn arguments(&self, name: &str) -> Vec<String> {
+        let mut arguments = vec![format!("{name}@{}", self.version)];
+        if !self.default_features {
+            arguments.push("--no-default-features".into());
+        }
+        if !self.features.is_empty() {
+            arguments.extend(["--features".into(), self.features.join(",")]);
+        }
+        if let Some(target) = &self.target {
+            arguments.extend(["--target".into(), target.clone()]);
+        }
+        arguments
+    }
 }
 
 /// El contenido de un `catalog.toml`, con cada ítem por su `tipo/nombre`.
@@ -103,5 +128,20 @@ mod tests {
         for file in ["../main.rs", "/tmp/a.rs", "C:/a.rs", r"a\..\b.rs", "a.toml"] {
             assert!(load(file).is_err(), "{file}");
         }
+    }
+
+    #[test]
+    fn a_crate_keeps_its_options_in_cargo_add() {
+        let arguments = |text: &str| {
+            let dependency: Dependency = toml::from_str(text).unwrap();
+            dependency.arguments("a").join(" ")
+        };
+        assert_eq!(arguments("version = '1'"), "a@1");
+        assert_eq!(
+            arguments(
+                "version = '1'\ndefault-features = false\nfeatures = ['x', 'y']\ntarget = 'cfg(unix)'"
+            ),
+            "a@1 --no-default-features --features x,y --target cfg(unix)"
+        );
     }
 }
