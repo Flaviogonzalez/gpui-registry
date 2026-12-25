@@ -219,14 +219,7 @@ impl Project {
             return Ok(());
         }
         let mut command = self.cargo("add");
-        command.arg(format!("{name}@{}", dependency.version));
-        if !dependency.features.is_empty() {
-            command.args(["--features", &dependency.features.join(",")]);
-        }
-        if let Some(target) = &dependency.target {
-            command.args(["--target", target]);
-        }
-        command.arg("--quiet");
+        command.args(dependency.arguments(name)).arg("--quiet");
         if !command
             .status()
             .context("no se pudo ejecutar cargo")?
@@ -515,6 +508,7 @@ mod tests {
         let dependency = Dependency {
             version: "2".into(),
             features: Vec::new(),
+            default_features: true,
             target: Some("cfg(windows)".into()),
         };
         project.add_crate("w", &dependency).unwrap();

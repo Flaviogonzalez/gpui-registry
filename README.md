@@ -71,7 +71,7 @@ Cada ítem se llama `tipo/nombre`, con cualquier tipo. Solo `description` es obl
 
 - `files`: archivos que se copian a `src/ui`, con la misma ruta. Los de una carpeta que incluye su `mod.rs` se declaran ahí; el resto los declara `add`.
 - `requires`: ítems que se instalan antes, de cualquier catálogo del proyecto.
-- `crates`: dependencias de Cargo, con `version`, `features` y `target` (`cfg(windows)`), que la limita a un sistema.
+- `crates`: dependencias de Cargo, con `version`, `features`, `default-features` y `target` (`cfg(windows)`), que la limita a un sistema.
 - `init`: línea para `ui::init`, con rutas desde `src/ui`.
 
 `button` equivale a `components/button`. Si varios tipos comparten el nombre, se elige el que requiere a los demás.
