@@ -1,0 +1,3 @@
+[workspace]
+# Publishes only when the release PR is merged.
+release_always = false
