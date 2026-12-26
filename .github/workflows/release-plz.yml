@@ -1,0 +1,58 @@
+# Keeps a PR open with the next version and its changelog. Merging it publishes that version to
+# crates.io and creates its tag and GitHub release.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release:
+    if: github.repository_owner == 'Flaviogonzalez'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      # crates.io trusts this workflow, without a stored token.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  pull-request:
+    if: github.repository_owner == 'Flaviogonzalez'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-pull-request
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        id: release-plz
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # A PR opened with GITHUB_TOKEN does not start the CI.
+      - if: steps.release-plz.outputs.prs_created == 'true'
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+        env:
+          BRANCH: ${{ fromJSON(steps.release-plz.outputs.pr).head_branch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

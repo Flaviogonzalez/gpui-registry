@@ -8,7 +8,7 @@ description = "Copies GPUI components from catalogs into your project, in the st
 repository = "https://github.com/Flaviogonzalez/gpui-registry"
 keywords = ["gpui", "shadcn", "components", "ui", "cli"]
 categories = ["command-line-utilities", "gui", "development-tools"]
-exclude = [".github", ".gitattributes"]
+exclude = [".github", ".gitattributes", "release-plz.toml"]
 
 [dependencies]
 anyhow = "1"

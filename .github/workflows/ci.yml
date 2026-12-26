@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release-plz.yml starts it on the release PR.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,8 +18,39 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup update stable && rustup default stable
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  # The version in `rust-version` of Cargo.toml.
+  minimum-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --locked
+
+  # Creates an application with the default catalog, as published.
+  application:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+      - run: rustup update stable && rustup default stable
+      - run: cargo install --locked --path .
+      - run: cargo new "$RUNNER_TEMP/app"
+      - run: cd "$RUNNER_TEMP/app" && gpui-registry init
+      - run: cd "$RUNNER_TEMP/app" && gpui-registry add input dialog
+      - run: cd "$RUNNER_TEMP/app" && gpui-registry add --no-check && gpui-registry diff
